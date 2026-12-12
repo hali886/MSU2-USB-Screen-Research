@@ -1395,7 +1395,7 @@ def UI_Page():#进行图像界面显示
     global Label1,root,s1,s2,s3,Label2,Label3,Label4,Label5,Label6,Text1
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
-    root.title("USB屏幕助手V1.0")#设置标题
+    root.title("USB屏幕助手 v1.0.6 修复版")#设置标题
     size_show=pyautogui.size()
     Show_X=int(size_show.width/2)-int(Show_W/2)
     Show_Y=int(size_show.height/2)-int(Show_H/2)
@@ -1721,6 +1721,12 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
         
 
 
+# [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
+print("=" * 64)
+print("  >>> 程序版本 v1.0.6 (2026-12-12) <<<")
+print("  >>> 已修复: 串口占用 / str+bytes / key_eff崩溃 / CPU占用 <<<")
+print("  >>> 若你看到的不是 v1.0.6, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
     print("该设备具有" + str(psutil.cpu_count(logical=False)) + "个内核和" + str(psutil.cpu_count()) + "个逻辑处理器")
@@ -1758,6 +1764,7 @@ FC=BLUE
 BC=BLACK
 key_on=0
 key_off=0
+key_eff=0  # [v1.0.5 修复] 按键生效标志,原版从未初始化导致 UnboundLocalError
 State_change=1#状态发生变化
 gif_num=0
 machine_model=5#定义初始状态
@@ -1801,7 +1808,7 @@ def main():
             time.sleep(0.4)  # 未连接时降低扫描频率,避免反复开关串口导致端口占用
         elif Device_State == 1:
             MSN_Device_1_State_machine()
-            time.sleep(0.03)  # [v1.0.5 修复]已连接时轻微节流
+            time.sleep(0.03)  # [v1.0.5 修复]已连接时轻微节流,避免状态机全速空转导致CPU占用过高
         time.sleep(0.01)  # 让出CPU
 
 if __name__ == "__main__":
