@@ -489,7 +489,7 @@ def Read_MSN_Data(name_use):#读取MSN_data中的数据
             print(str(My_MSN_Data[i].name)+'='+str(use_data))
             return use_data
     if name_use!=0:
-        print('"'+name_use+'"'+'不存在,请检查名称是否正确')
+        print('"'+str(name_use)+'"'+'不存在,请检查名称是否正确')
     return 0
 
 def Write_MSN_Data(name_use,data_w):#在MSN_data写入数据
@@ -498,13 +498,13 @@ def Write_MSN_Data(name_use,data_w):#在MSN_data写入数据
         if(My_MSN_Data[i].name == name_use):
             if(int(My_MSN_Data[i].family)//32==0):#数据类型为u8地址(16bit)
                 Write_M_u8(int(My_MSN_Data[i].data[0])*256+int(My_MSN_Data[i].data[1]),data_w)
-                print('"'+name_use+'"'+'写入'+str(data_w)+'完成')
+                print('"'+str(name_use)+'"'+'写入'+str(data_w)+'完成')
                 return 0
             elif(int(My_MSN_Data[i].family)//32==1): #数据类型为u16地址(8bit)
                 Write_M_u16(int(My_MSN_Data[i].data[0]),data_w)
-                print('"'+name_use+'"'+'写入'+str(data_w)+'完成')
+                print('"'+str(name_use)+'"'+'写入'+str(data_w)+'完成')
                 return 0
-    print('"'+name_use+'"'+'不存在,请检查名称是否正确')
+    print('"'+str(name_use)+'"'+'不存在,请检查名称是否正确')
 
 def Write_Flash_Page(Page_add,data_w,Page_num):#往Flash指定页写入256B数据
     #先把数据传输完成
