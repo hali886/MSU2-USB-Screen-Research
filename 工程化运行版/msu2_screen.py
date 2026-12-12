@@ -77,8 +77,9 @@ def Get_Photo_Path1():#获取文件路径
 def Get_Photo_Path2():#获取文件路径
     global photo_path2,Label4
     photo_path2=tk.filedialog.askopenfilename(title="选择文件",filetypes=[('Bin file','*.bin')])
-    Label4.config(text=photo_path2[-20:])
-    photo_path2=photo_path2[:-4]
+    Label4.config(text=photo_path2[-20:] if photo_path2 else '')
+    if photo_path2:
+        photo_path2=photo_path2[:-4]  # [修复]取消选择时不切片
     #print(photo_path2)
     
 def Get_Photo_Path3():#获取文件路径
@@ -104,7 +105,14 @@ def Writet_Photo_Path1():#写入文件
     if write_path1==0:#确保上次执行写入完毕
         Text1.delete(1.0,END)#清除文本框
         Text1.insert(END,'图像格式转换...\n')#在文本框开始位置插入“内容一”
-        im1=Image.open(photo_path1)
+        if not photo_path1 or not os.path.exists(photo_path1):  # [修复]未选文件
+            Text1.insert(END,'错误:请先选择背景图像文件!\n')
+            return
+        try:
+            im1=Image.open(photo_path1)
+        except Exception as _e:
+            Text1.insert(END,'错误:无法打开图像 '+str(_e)+'\n')
+            return
         if im1.width>=(im1.height*2):#图片长宽比例超过2:1
             im2=im1.resize((int(80*im1.width/im1.height),80))
             Img_m=int(im2.width/2)
@@ -139,8 +147,14 @@ def Writet_Photo_Path3():#写入文件
     if write_path3==0:#确保上次执行写入完毕
         Text1.delete(1.0,END)#清除文本框
         Text1.insert(END,'图像格式转换...\n')#在文本框开始位置插入“内容一”
-        
-        im1=Image.open(photo_path3)  
+        if not photo_path3 or not os.path.exists(photo_path3):  # [修复]未选文件
+            Text1.insert(END,'错误:请先选择相册图像文件!\n')
+            return
+        try:
+            im1=Image.open(photo_path3)
+        except Exception as _e:
+            Text1.insert(END,'错误:无法打开图像 '+str(_e)+'\n')
+            return  
         if im1.width>=(im1.height*2):#图片长宽比例超过2:1
             im2=im1.resize((int(80*im1.width/im1.height),80))
             Img_m=int(im2.width/2)
@@ -190,20 +204,32 @@ def Writet_Photo_Path4():#写入文件
         Text1.delete(1.0,END)#清除文本框
         Text1.insert(END,'动图格式转换中...\n')#在文本框开始位置插入“内容一”
         time.sleep(0.1)
+        if not photo_path4:  # [修复]未选动图文件
+            Text1.insert(END,'错误:请先选择动图文件(A0~A35)!\n')
+            return
         Path_use=photo_path4
-        if Path_use[-4]=='.':#
-            write_path4=Path_use[-4:]
+        _ext=''
+        if len(Path_use)>=4 and Path_use[-4]=='.':
+            _ext=Path_use[-4:]
+            Path_use=Path_use[:-4]
+        elif len(Path_use)>=5 and Path_use[-5]=='.':
+            _ext=Path_use[-5:]
             Path_use=Path_use[:-5]
-            
-        elif Path_use[-5]=='.':
-            write_path4=Path_use[-5:]
-            Path_use=Path_use[:-6]
         else:
-            Text1.insert(END,'动图名称不符合要求！\n')#在文本框开始位置插入“内容一”
+            Text1.insert(END,'动图名称不符合要求！\n')
+            return
         Img_data_use=bytearray()
         u_time=time.time()
         for i in range(0,36):#依次转换36张图片
-            im1=Image.open(Path_use+str(i)+write_path4)
+            _fp=Path_use+str(i)+_ext
+            if not os.path.exists(_fp):  # [修复]缺图跳过并提示
+                Text1.insert(END,'警告:缺少 '+str(i)+' 号帧,已跳过\n')
+                continue
+            try:
+                im1=Image.open(_fp)
+            except Exception as _e:
+                Text1.insert(END,'警告:帧 '+str(i)+' 读取失败,已跳过\n')
+                continue
             if im1.width>=(im1.height*2):#图片长宽比例超过2:1
                 im2=im1.resize((int(80*im1.width/im1.height),80))
                 Img_m=int(im2.width/2)
