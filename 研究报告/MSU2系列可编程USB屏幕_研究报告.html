@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MSU2 系列可编程 USB 屏幕 · 研究报告</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#ffffff; --ink:#1f2733; --sub:#5b6675; --line:#e4e8ee;
+    --accent:#2563eb; --accent2:#0ea5a4; --code:#0f172a; --codeink:#d6e2f0;
+    --warn:#b45309; --tag:#eef2ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.75;font-size:15px}
+  .wrap{display:flex;max-width:1240px;margin:0 auto}
+  nav{position:sticky;top:0;height:100vh;width:240px;flex:0 0 240px;padding:28px 18px;
+    border-right:1px solid var(--line);background:#fff;overflow:auto}
+  nav h3{font-size:13px;letter-spacing:.12em;color:var(--sub);text-transform:uppercase;margin:0 0 14px}
+  nav a{display:block;padding:7px 12px;border-radius:8px;color:var(--sub);text-decoration:none;font-size:14px;margin:2px 0}
+  nav a:hover{background:var(--tag);color:var(--accent)}
+  main{flex:1;min-width:0;padding:40px 44px 90px}
+  header.hero{background:linear-gradient(135deg,#1e3a8a,#2563eb 55%,#0ea5a4);color:#fff;
+    border-radius:20px;padding:38px 40px;box-shadow:0 14px 34px rgba(37,99,235,.22)}
+  header.hero .kick{font-size:13px;letter-spacing:.16em;opacity:.85}
+  header.hero h1{margin:10px 0 12px;font-size:30px;line-height:1.3}
+  header.hero p{margin:0;opacity:.92;max-width:760px}
+  .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+  .meta span{background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.28);
+    padding:5px 12px;border-radius:999px;font-size:12.5px}
+  section{margin-top:40px}
+  h2{font-size:21px;margin:0 0 16px;padding-left:12px;border-left:4px solid var(--accent)}
+  h3{font-size:16px;margin:24px 0 10px;color:var(--ink)}
+  p{margin:10px 0}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin:14px 0}
+  .grid{display:grid;gap:14px}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+  .stat .n{font-size:24px;font-weight:700;color:var(--accent)}
+  .stat .l{font-size:12.5px;color:var(--sub);margin-top:4px}
+  table{width:100%;border-collapse:collapse;margin:12px 0;background:#fff;border-radius:10px;overflow:hidden;font-size:13.5px}
+  th,td{border-bottom:1px solid var(--line);padding:10px 12px;text-align:left;vertical-align:top}
+  th{background:#f0f3f8;color:var(--sub);font-weight:600}
+  tr:last-child td{border-bottom:none}
+  code{background:#eef1f6;color:#b02a5b;padding:1px 6px;border-radius:5px;font-size:12.5px;
+    font-family:"SF Mono",Consolas,Monaco,monospace}
+  pre{background:var(--code);color:var(--codeink);padding:18px 20px;border-radius:12px;
+    overflow:auto;font-size:12.7px;line-height:1.65;font-family:"SF Mono",Consolas,Monaco,monospace}
+  pre .c{color:#7d8fa6} pre .k{color:#7dd3fc} pre .s{color:#fca5a5} pre .n{color:#fbbf24}
+  .tag{display:inline-block;background:var(--tag);color:var(--accent);font-size:11.5px;
+    padding:2px 9px;border-radius:999px;margin-right:6px;font-weight:600}
+  .tag.g{background:#e6f7f6;color:#0e7490}
+  .tag.o{background:#fff4e5;color:var(--warn)}
+  .note{border-left:4px solid var(--accent2);background:#eefaf9;padding:12px 16px;border-radius:0 10px 10px 0;margin:14px 0;color:#285e5c}
+  .warn{border-left:4px solid var(--warn);background:#fff8ee;padding:12px 16px;border-radius:0 10px 10px 0;margin:14px 0;color:#7c4a12}
+  ul{margin:10px 0;padding-left:22px} li{margin:6px 0}
+  .flow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:14px 0}
+  .flow .box{background:#fff;border:1px solid var(--line);border-radius:9px;padding:9px 13px;font-size:13px}
+  .flow .arw{color:var(--accent);font-weight:700}
+  footer{margin-top:50px;padding-top:20px;border-top:1px solid var(--line);color:var(--sub);font-size:12.5px}
+  @media(max-width:900px){nav{display:none} main{padding:24px 18px 60px} .g2,.g3{grid-template-columns:1fr} header.hero h1{font-size:24px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav>
+  <h3>目录</h3>
+  <a href="#s1">01 · 它是什么</a>
+  <a href="#s2">02 · 硬件架构</a>
+  <a href="#s3">03 · 固件与烧录</a>
+  <a href="#s4">04 · Demo 逆向分析</a>
+  <a href="#s5">05 · 完整 API 清单</a>
+  <a href="#s6">06 · 串口协议</a>
+  <a href="#s7">07 · 工作流与显示模式</a>
+  <a href="#s8">08 · 结论与建议</a>
+</nav>
+<main>
+
+<header class="hero">
+  <div class="kick">TECHNICAL RESEARCH REPORT · 2024</div>
+  <h1>MSU2 系列可编程 USB 屏幕<br>深度研究报告</h1>
+  <p>基于官方《使用及开发指南 v1.10》与 <b>MSU2_MINI_DemoV1.6.exe</b> 上位机程序的字节码逆向分析，还原硬件架构、烧录体系、完整 API 接口与串口通信协议。</p>
+  <div class="meta">
+    <span>来源 1：官方 PDF（墨砺工作室）</span>
+    <span>来源 2：Demo 程序逆向（Python 3.11 / PyInstaller）</span>
+    <span>文档版本 v1.10 · 2024.11.2</span>
+  </div>
+</header>
+
+<section id="s1">
+  <h2>01 · 它是什么</h2>
+  <div class="card">
+    <p>MSU2 是墨砺工作室（MORI ATELIERS）出品的一款<b>可编程 USB 副屏</b>——插到电脑 USB 口上，可由上位机程序驱动显示时钟、相册、动图、PC 性能监控乃至屏幕投屏，同时对外留出 I2C/SPI/UART 接口，能当一块带屏的 MCU 开发板用。官方把它定位为"电脑副屏"，但硬件本质上是一块<b>可直接刷写的嵌入式显示终端</b>。</p>
+    <div class="grid g3">
+      <div class="stat"><div class="n">CH32X033F8P6</div><div class="l">主控 MCU · 沁恒 RISC-V</div></div>
+      <div class="stat"><div class="n">P25D80</div><div class="l">板载 Flash · 1024 KB</div></div>
+      <div class="stat"><div class="n">1.54″ / 0.96″</div><div class="l">MSU2 / MSU2_MINI 屏幕</div></div>
+    </div>
+  </div>
+  <div class="note"><b>两个来源的关系：</b>PDF 是"说明书 + 部分 API 文档"；而 Demo 压缩包里其实是一个 Windows 可执行文件，逆向后发现它内嵌了<b>完整Python上位机源码</b>（编译成 .pyc），包含比官方 PDF 多得多的接口。本报告把两者合并分析。</div>
+</section>
+
+<section id="s2">
+  <h2>02 · 硬件架构</h2>
+  <div class="grid g2">
+    <div class="card">
+      <h3><span class="tag">MSU2</span> 1.54 寸版本</h3>
+      <table>
+        <tr><th>项目</th><th>参数</th></tr>
+        <tr><td>屏幕</td><td>ST7789，240×240</td></tr>
+        <tr><td>PCB 尺寸</td><td>45.72 × 31 × 1 mm</td></tr>
+        <tr><td>外壳尺寸</td><td>48.9 × 34.1 × 11.2 mm</td></tr>
+        <tr><td>对外接口</td><td>J1 USB、J2/J3 UART、JP2 I2C、JP3/JP4 SPI、J4 LCD</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3><span class="tag g">MSU2_MINI</span> 0.96 寸版本</h3>
+      <table>
+        <tr><th>项目</th><th>参数</th></tr>
+        <tr><td>屏幕</td><td>ST7735S，160×80</td></tr>
+        <tr><td>PCB 尺寸</td><td>46 × 12 × 2 mm</td></tr>
+        <tr><td>电池座</td><td>板载（可RTC/电池供电场景）</td></tr>
+        <tr><td>对外接口</td><td>USB、J1 LCD、JP1 I2C、JP2/JP3 排针</td></tr>
+      </table>
+    </div>
+  </div>
+  <div class="card">
+    <h3>Flash 存储规划（P25D80）</h3>
+    <p>1024 KB / 256 B 每页 / 共 4096 页，10 万次擦写、常温保存 20 年。擦除与写入以<b>页</b>为单位，读取可任意指定地址与长度。从 Demo 逆向出的典型页分配：</p>
+    <table>
+      <tr><th>页地址区间</th><th>用途</th><th>依据</th></tr>
+      <tr><td>0 ~ 3599</td><td>系统 / 动图资源区</td><td>Demo 动图从 3600 页附近开始烧写</td></tr>
+      <tr><td>3600 ~ 3628</td><td>单色 / 彩色图片素材（如 Demo1.bin）</td><td>API 文档示例 + <code>show_gif</code> 使用 3600</td></tr>
+      <tr><td>3651 ~ 3778</td><td>英文字库 ASC64.bin（32×64，128 页）</td><td>官方 API 示例</td></tr>
+      <tr><td>3699 / 3826 / 3926</td><td>单色图标 / 彩色背景 / 时钟背景</td><td>状态机中的硬编码页地址</td></tr>
+    </table>
+    <div class="warn"><b>Flash 写入铁律：</b>擦除把 bit 置 1、写入只能把 1 变 0。因此写入前必须先擦除目标区域，否则数据会错乱。字库/图片 API 内部已做"先擦后写"，但直接调底层写页函数时要自行保证。</div>
+  </div>
+</section>
+
+<section id="s3">
+  <h2>03 · 固件与烧录</h2>
+  <div class="card">
+    <h3>两级固件</h3>
+    <ul>
+      <li><b>主控固件</b>（跑在 CH32X033F8P6 上）：用沁恒官方 <code>WCHISPTool</code> 烧录。选芯片系列 CH32X03X、型号 CH32X033F8P6、接口 USB，并<b>关闭 RST 引脚复位</b>。进入烧录模式需把芯片第 6 脚 <code>PC17/USB_D+</code> 短接到 3.3V 再上电，插入 1~3 秒后松开镊子即进入 USB 烧录模式。</li>
+      <li><b>闪存固件</b>（Flash_Vx.x.bin）：存放图像/字库出厂数据，更换 Flash 芯片或数据损坏时用上位机"闪存固件更新"恢复，约 10 秒完成。</li>
+    </ul>
+    <div class="flow">
+      <span class="box">短接 USB_D+ ↔ 3.3V</span><span class="arw">→</span>
+      <span class="box">插入 USB 上电</span><span class="arw">→</span>
+      <span class="box">松开短接</span><span class="arw">→</span>
+      <span class="box">WCHISPTool 识别设备</span><span class="arw">→</span>
+      <span class="box">解除代码保护 → 下载</span>
+    </div>
+  </div>
+  <div class="card">
+    <h3>上位机可烧录的自定义内容</h3>
+    <table>
+      <tr><th>功能</th><th>格式要求</th><th>关键约束</th></tr>
+      <tr><td>背景图片 / 相册图</td><td>JPG/JPEG/BMP/PNG</td><td>1.54″ 按 1:1 居中裁剪，0.96″ 按 2:1 居中裁剪</td></tr>
+      <tr><td>待机动图</td><td>36 张，命名 A0~A35，格式统一</td><td>100 ms/张切换，3.6 s 循环；建议 ≤2000×1000，缺图会卡住</td></tr>
+      <tr><td>字库</td><td>英文 ASCII 顺序 / 汉字 GB2312 编码</td><td>汉字建议 16×16（占 255 KB）；英文点阵宽高比 1:2</td></tr>
+    </table>
+    <p style="color:var(--sub);font-size:13px">动图可借助 PotPlayer「连续截图」生成：把截图间隔设为 100 ms，可得到播放速度匹配的 A0~A35 序列。</p>
+  </div>
+</section>
+
+<section id="s4">
+  <h2>04 · Demo 程序逆向分析 <span class="tag o">本次重点发现</span></h2>
+  <div class="card">
+    <p><code>MSU2_MINI_DemoV1.6.exe</code> 是 PyInstaller 打包的 <b>Python 3.11 Windows GUI 程序</b>（PE32+，约 15 MB，含 967 个归档文件）。用 pyinstxtractor 解包后定位到主模块 <code>MSU2_MINI_DemoV1.6_Output.pyc</code>，再从字节码中提取出完整的类、函数、字符串与命令常量，还原出程序全貌。</p>
+    <div class="note"><b>程序名：</b>界面标题为「USB屏幕助手 V1.0」。依赖库：<code>pyserial</code>（串口）、<code>psutil</code>（系统信息）、<code>pyautogui</code>（截屏）、<code>Pillow</code>（图像处理）、<code>tkinter</code>（界面）。</div>
+
+    <h3>代码结构（按职责分组）</h3>
+    <table>
+      <tr><th>分组</th><th>函数 / 类</th><th>作用</th></tr>
+      <tr><td>设备模型</td><td><code>MSN_Device(com,version)</code>、<code>MSN_Data(name,unit,family,data)</code></td><td>描述串口设备与指标数据项</td></tr>
+      <tr><td>串口底层</td><td><code>SER_Write</code>、<code>SER_Read</code></td><td>收发字节流，维护 <code>Device_State</code></td></tr>
+      <tr><td>内存/SFR</td><td><code>Read_M_u8/u16</code>、<code>Write_M_u8/u16</code>、<code>Read_M_SFR_Data</code>、<code>Read_ADC_CH</code></td><td>读写主控内存、读 ADC（按键检测）</td></tr>
+      <tr><td>数据项</td><td><code>Read_MSN_Data</code>、<code>Write_MSN_Data</code>、<code>Print_MSN_Data</code></td><td>按名称读写"MSN 数据项"</td></tr>
+      <tr><td>Flash</td><td><code>Erase_Flash_page</code>、<code>Write_Flash_Page(_fast)</code>、<code>Read_Flash_byte</code>、<code>Write_Flash_Photo_fast</code>、<code>Write_Flash_hex_fast</code>、<code>Write_Flash_ZK</code></td><td>页擦除、写图、写字库、写固件</td></tr>
+      <tr><td>LCD</td><td><code>LCD_Set_XY/Size/Color</code>、<code>LCD_Photo</code>、<code>LCD_ADD</code>、<code>LCD_State</code>、<code>LCD_DATA</code>、<code>LCD_Photo_wb</code>、<code>LCD_ASCII_32X64</code>、<code>LCD_GB2312_16X16</code>、<code>LCD_Color_set</code> 及各自 <code>_MIX</code> 版本</td><td>坐标/尺寸/颜色设置、彩图/单色图/字符显示、叠加显示</td></tr>
+      <tr><td>应用展示</td><td><code>show_gif</code>、<code>show_PC_state</code>、<code>show_Photo1</code>、<code>show_PC_time</code>、<code>show_PC_Screen</code></td><td>动图、PC 状态、相册、时钟、投屏</td></tr>
+      <tr><td>基础设施</td><td><code>Get_MSN_Device</code>、<code>MSN_Device_1_State_machine</code>、<code>UI_Page</code>、<code>Screen_Date_get</code>、<code>TIM1</code></td><td>设备发现、主状态机、UI、截屏线程、定时器</td></tr>
+    </table>
+
+    <h3>界面功能（从 UI_Page 字符串还原）</h3>
+    <p>上翻页 / 下翻页、选择背景图像、选择闪存固件、烧写、切换显示方向、选择相册图像、选择动图文件，以及 Red / Green / Blue 三个颜色滑块（调节前景色 RGB）。底部有文本日志框（"烧写完成，耗时…ms" 等提示）与设备连接状态标签（"设备未连接 / 已连接 / MSN设备——连接完成"）。</p>
+  </div>
+</section>
+
+<section id="s5">
+  <h2>05 · 完整 API 清单</h2>
+  <div class="card">
+    <p>下列签名全部从字节码中<b>确切提取</b>（函数名与参数名）。<span class="tag">PDF</span> 表示官方文档有说明，<span class="tag g">逆向</span> 表示仅在 Demo 源码中发现。</p>
+    <table>
+      <tr><th>API</th><th>参数</th><th>来源</th></tr>
+      <tr><td><code>Erase_Flash_page</code></td><td>add, size</td><td><span class="tag">PDF</span><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Write_Flash_Photo_fast</code></td><td>Page_add, Photo_name</td><td><span class="tag">PDF</span><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Write_Flash_ZK</code></td><td>Page_add, ZK_name</td><td><span class="tag">PDF</span><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_Photo_wb</code></td><td>X, Y, X_Size, Y_Size, Page_Add, FC, BC</td><td><span class="tag">PDF</span><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_Photo_wb_MIX</code></td><td>X, Y, X_Size, Y_Size, Page_Add, FC, BG_Page</td><td><span class="tag">PDF</span><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Write_Flash_Page</code> / <code>_fast</code></td><td>Page_add, data_w, Page_num</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Write_Flash_hex_fast</code></td><td>Page_add, img_use</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Read_Flash_byte</code></td><td>add</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_Set_XY</code> / <code>LCD_Set_Size</code> / <code>LCD_Set_Color</code></td><td>LCD_D0, LCD_D1</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_Photo</code> / <code>LCD_ADD</code></td><td>X, Y, X_Size, Y_Size, Page_Add</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_State</code></td><td>LCD_S</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_DATA</code></td><td>data_w, size</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_ASCII_32X64</code> / <code>_MIX</code></td><td>X, Y, Txt, FC, BC/BG_Page, Num_Page</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_GB2312_16X16</code> / <code>_MIX</code></td><td>X, Y, Txt, FC, BC/BG_Page</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>LCD_Color_set</code></td><td>X, Y, X_Size, Y_Size, F_Color</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Write_LCD_Photo_fast</code> / <code>_fast1</code></td><td>x_star, y_star, x_size, y_size, Photo_name</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Write_LCD_Screen_fast</code> / <code>_fast1</code></td><td>x_star, y_star, x_size, y_size, Photo_data</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Read_M_u8/u16</code>、<code>Write_M_u8/u16</code></td><td>add [, data_w]</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Read_ADC_CH</code></td><td>ch</td><td><span class="tag g">逆向</span></td></tr>
+      <tr><td><code>Read/Write/Print_MSN_Data</code></td><td>name_use [, data_w]</td><td><span class="tag g">逆向</span></td></tr>
+    </table>
+    <p style="color:var(--sub);font-size:13px">配色为 RGB565：红 <code>0xf800</code>、绿 <code>0x07e0</code>、蓝 <code>0x001f</code>、黄 <code>0xffe0</code>、白 <code>0xffff</code>、黑 <code>0x0000</code>。屏幕坐标系以左上角为原点（160×80 屏：X=0~159，Y=0~79）。</p>
+  </div>
+</section>
+
+<section id="s6">
+  <h2>06 · 串口通信协议 <span class="tag o">逆向推断</span></h2>
+  <div class="card">
+    <p>所有 API 最终都通过 <code>SER_Write(bytearray)</code> 发送命令帧、<code>SER_Read()</code> 轮询应答。从字节码的 <code>LOAD_CONST</code> 还原出命令字与参数编码（数值为确凿提取，语义为合理推断）：</p>
+    <table>
+      <tr><th>命令族</th><th>帧结构（推断）</th><th>对应 API</th></tr>
+      <tr><td>内存读 u8</td><td><code>[0x00, 0x30, 0x00, addr_hi, addr_lo, 0x00]</code> → 应答第 5 字节</td><td><code>Read_M_u8</code></td></tr>
+      <tr><td>内存写 u8/u16</td><td><code>[0x00, 0x30, 0x80/0x20, addr_hi, addr_lo, data...]</code></td><td><code>Write_M_u8/u16</code></td></tr>
+      <tr><td>ADC 读</td><td><code>[0x08, ch, 0, 0, 0, 0]</code> → 应答 recv[4]·256 + recv[5]</td><td><code>Read_ADC_CH</code></td></tr>
+      <tr><td>Flash 擦除</td><td><code>[0x03, 0x02, add_hi, add_lo, size_hi, size_lo]</code></td><td><code>Erase_Flash_page</code></td></tr>
+      <tr><td>Flash 读字节</td><td><code>[0x03, 0x00, addr_hi, addr_lo, ...]</code></td><td><code>Read_Flash_byte</code></td></tr>
+      <tr><td>LCD 设坐标</td><td><code>[0x02, 0x00, x_hi, x_lo, y_hi, y_lo]</code>（小端）</td><td><code>LCD_Set_XY</code></td></tr>
+      <tr><td>LCD 状态/纯色</td><td><code>[0x02, 0x03, 0x0A/0x0B, ...]</code></td><td><code>LCD_State</code> / <code>LCD_Color_set</code></td></tr>
+      <tr><td>批量数据</td><td>命令字 <code>0x04 / 0x40</code>，分包发送像素字节</td><td><code>LCD_DATA</code> / <code>Write_Flash_Page_fast</code></td></tr>
+      <tr><td>设备握手</td><td>发送 ASCII <code>"MSN09"</code>（M S N 0 9）</td><td><code>Get_MSN_Device</code></td></tr>
+    </table>
+    <div class="warn"><b>说明：</b>命令字数值来自字节码常量，可信度高；但字段语义（如 0x30 的子命令、地址高低位次序）是结合参数变换逻辑推断的，若要精确复现建议用逻辑分析仪抓真实串口波形核对。</div>
+  </div>
+</section>
+
+<section id="s7">
+  <h2>07 · 工作流与显示模式</h2>
+  <div class="card">
+    <h3>设备连接流程</h3>
+    <div class="flow">
+      <span class="box">扫描串口 comports()</span><span class="arw">→</span>
+      <span class="box">打开串口</span><span class="arw">→</span>
+      <span class="box">Send "MSN09" 握手</span><span class="arw">→</span>
+      <span class="box">解析设备/MSN数据项</span><span class="arw">→</span>
+      <span class="box">启动截屏线程</span>
+    </div>
+    <p>若检测不到串口提示"未检测到串口，请确保设备已连接到电脑"；被占用则提示"无法打开，请检查是否被其他程序占用"。Win10/11 免驱，Win7/XP 需额外驱动。</p>
+
+    <h3>五种显示模式（主状态机切换）</h3>
+    <table>
+      <tr><th>模式</th><th>数据来源</th><th>实现要点</th></tr>
+      <tr><td>动图 show_gif</td><td>Flash 图片页</td><td>按 gif_num 逐页 LCD_Photo 播放</td></tr>
+      <tr><td>PC 状态 show_PC_state</td><td>psutil 实时数据</td><td>CPU/内存/电池/磁盘占用，单色字叠加显示</td></tr>
+      <tr><td>相册 show_Photo1</td><td>烧录的相册图</td><td>蓝底黑字切换</td></tr>
+      <tr><td>时钟 show_PC_time</td><td>datetime.now()</td><td>32×64 ASCII 叠加到彩色背景（_MIX）</td></tr>
+      <tr><td>投屏 show_PC_Screen</td><td>pyautogui.screenshot</td><td>双缓冲 G_screnn0/1，缩放裁剪后分包刷屏</td></tr>
+    </table>
+    <div class="note"><b>投屏原理：</b>截屏线程以 pyautogui 抓取屏幕 → 缩放到 240×240 / 160×80 → 裁剪 → 转成 RGB565 字节流 <code>Screen_Date_Process</code> → 主循环通过 <code>Write_LCD_Screen_fast</code> 分包推给屏幕。双缓冲 + 定时器（TIM1）避免阻塞。</div>
+  </div>
+</section>
+
+<section id="s8">
+  <h2>08 · 结论与建议</h2>
+  <div class="card">
+    <h3>一句话总结</h3>
+    <p>这是一套<b>「带屏 RISC-V 小开发板 + 完整 Python 上位机」</b>组合：官方 PDF 负责讲烧录与基础 API，Demo 程序则暴露了几乎全部底层接口和一套可直接跑的应用范例。对二次开发者而言，真正的金矿是那个 exe——逆向出的源码足以让人绕开官方程序，自己写驱动、做定制界面，甚至把它接入 Home Assistant / 工控面板等场景。</p>
+    <h3>实用建议</h3>
+    <ul>
+      <li><b>想快速用起来：</b>直接用官方上位机烧背景图/动图/字库即可，无需碰代码。</li>
+      <li><b>想二次开发：</b>以逆向出的函数签名为 API 参考，先实现串口帧收发 <code>SER_Write/SER_Read</code>，再逐层封装 LCD / Flash 接口；建议用逻辑分析仪校准协议细节。</li>
+      <li><b>避坑：</b>① 写 Flash 前先擦除；② 动图必须齐全 A0~A35 且格式统一；③ 单色图宽度取 8 的整数倍；④ 若与蓝牙冲突，先关蓝牙再运行；⑤ 它不会被系统识别为扩展屏，投屏要靠专用程序。</li>
+    </ul>
+    <h3>本报告局限</h3>
+    <p>PDF 中的引脚定义、接线图、Image2Lcd/字库生成器配置截图等为图片，文本提取时被省略，硬件细节以文字描述为准；协议字段语义属逆向推断，未经过实机波形验证。</p>
+  </div>
+</section>
+
+<footer>
+  报告基于用户提供的《使用及开发指南-MSU2系列可编程USB屏幕 v1.10》与 MSU2_MINI_DemoV1.6.zip 生成。逆向部分通过 PyInstaller 解包 + Python 3.11 字节码分析完成，仅供学习研究使用。
+</footer>
+
+</main>
+</div>
+</body>
+</html>

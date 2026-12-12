@@ -1,0 +1,20 @@
+# MSU2 / MSU2_MINI USB 屏幕助手 —— 运行依赖
+# 基于官方原版 V1.6 (MSU2_MINI_DemoV1.6_Output.py) 的实际 import 整理
+# 安装：pip install -r requirements.txt
+
+# 串口通信（与屏幕主控 CH32X033 通信，19200 8N1）
+pyserial>=3.5
+
+# 系统信息采集（PC 状态监控模式：CPU / 内存 / 网速 / 电池）
+psutil>=5.9.0
+
+# 屏幕截图（投屏模式 / PC 状态采集）
+pyautogui>=0.9.54
+
+# 图像处理（相册 / 动图 / 字库 / 投屏帧处理）
+Pillow>=10.0.0
+
+# 说明：
+# - tkinter 为标准库，Windows 自带；Linux 需另装系统包 python3-tk。
+# - 本程序为 Windows 桌面上位机，依赖图形界面与物理串口，建议在 Windows 10/11 上运行。
+# - 原版使用 pyautogui.screenshot()，在 Linux 无显示环境会失败，属预期行为。
