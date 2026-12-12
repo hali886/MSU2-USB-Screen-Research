@@ -19,6 +19,306 @@ from tkinter import *#引入UI库
 import tkinter.filedialog#用于获取文件路径
 from PIL import Image#引入PIL库进行图像处理
 import sys#用于关闭程序
+
+# ============================================================
+# [v2.0] 基础设施：日志中枢 / 配置 / 系统托盘 / 单实例保护
+# ============================================================
+import json as _json
+import collections as _collections
+import tkinter.ttk as _ttk
+from tkinter import messagebox as _mb
+from tkinter.scrolledtext import ScrolledText as _ScrolledText
+try:
+    import pystray as _pystray
+    from PIL import ImageDraw as _ImageDraw
+except Exception as _e:
+    _pystray = None
+    _ImageDraw = None
+try:
+    import winreg as _winreg
+except Exception:
+    _winreg = None
+
+
+def _program_dir():
+    try:
+        if getattr(sys, "frozen", False):
+            return os.path.dirname(os.path.abspath(sys.executable))
+        return os.path.dirname(os.path.abspath(__file__))
+    except Exception:
+        return os.getcwd()
+
+
+PROGRAM_DIR = _program_dir()
+CONFIG_PATH = os.path.join(PROGRAM_DIR, "msu2_settings.json")
+DEFAULT_SETTINGS = {
+    "close_action": "ask",   # ask | taskbar | tray | quit
+    "autostart": False,
+    "log_to_file": True,
+    "auto_scroll_log": True,
+}
+SETTINGS = dict(DEFAULT_SETTINGS)
+
+
+def load_settings():
+    global SETTINGS
+    try:
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+            if isinstance(data, dict):
+                for k in DEFAULT_SETTINGS:
+                    if k in data:
+                        SETTINGS[k] = data[k]
+    except Exception:
+        pass
+    return SETTINGS
+
+
+def save_settings():
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            _json.dump(SETTINGS, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+load_settings()
+
+
+class _LogHub:
+    """所有 print 的中转站：内存环形缓冲 + 磁盘日志文件（带轮转）。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.records = _collections.deque(maxlen=4000)
+        self._pending = {"out": "", "err": ""}
+        self.seq = 0
+        self.file = None
+        self.file_path = os.path.join(PROGRAM_DIR, "msu2.log")
+        self._open_log()
+
+    def _open_log(self):
+        if not SETTINGS.get("log_to_file", True):
+            return
+        try:
+            if os.path.exists(self.file_path) and os.path.getsize(self.file_path) > 2 * 1024 * 1024:
+                bak = self.file_path + ".1"
+                try:
+                    if os.path.exists(bak):
+                        os.remove(bak)
+                except Exception:
+                    pass
+                os.replace(self.file_path, bak)
+            self.file = open(self.file_path, "a", encoding="utf-8", buffering=1)
+        except Exception:
+            self.file = None
+
+    def feed(self, kind, s):
+        if not s:
+            return
+        with self.lock:
+            self._pending[kind] += s
+            while "\n" in self._pending[kind]:
+                line, self._pending[kind] = self._pending[kind].split("\n", 1)
+                self._emit(kind, line)
+
+    def _emit(self, kind, line):
+        self.seq += 1
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.records.append((self.seq, ts, kind, line))
+        if self.file:
+            try:
+                self.file.write("[%s][%s] %s\n" % (ts, "ERR" if kind == "err" else "LOG", line))
+            except Exception:
+                pass
+
+    def since(self, last_seq):
+        with self.lock:
+            return [r for r in self.records if r[0] > last_seq]
+
+
+LOG_HUB = _LogHub()
+
+
+class _StreamProxy:
+    """替换 sys.stdout/stderr：一行不落地转发给日志中枢，同时保留原控制台。"""
+
+    def __init__(self, kind, original):
+        self.kind = kind
+        self.original = original
+
+    def write(self, s):
+        LOG_HUB.feed(self.kind, s)
+        if self.original:
+            try:
+                self.original.write(s)
+            except Exception:
+                pass
+
+    def flush(self):
+        if self.original:
+            try:
+                self.original.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+
+sys.stdout = _StreamProxy("out", getattr(sys, "__stdout__", None))
+sys.stderr = _StreamProxy("err", getattr(sys, "__stderr__", None))
+
+
+# ---------------- 单实例保护：防止多开抢占串口 ----------------
+LOCK_FILE = os.path.join(PROGRAM_DIR, ".msu2_single_instance.lock")
+
+
+def _acquire_single_instance():
+    try:
+        if os.path.exists(LOCK_FILE):
+            try:
+                with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                    old_pid = int(f.read().strip())
+                if old_pid != os.getpid() and psutil.pid_exists(old_pid):
+                    return False
+            except Exception:
+                pass
+        with open(LOCK_FILE, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        return True
+    except Exception:
+        return True
+
+
+def _release_single_instance():
+    try:
+        if os.path.exists(LOCK_FILE):
+            with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                if int(f.read().strip()) == os.getpid():
+                    os.remove(LOCK_FILE)
+    except Exception:
+        pass
+
+
+# ---------------- 系统托盘 ----------------
+_tray_icon = None
+_tray_state = None
+
+
+def _make_tray_image(connected):
+    img = Image.new("RGB", (64, 64), (26, 26, 30))
+    if _ImageDraw:
+        d = _ImageDraw.Draw(img)
+        color = (46, 204, 92) if connected else (231, 76, 60)
+        d.rectangle([6, 14, 58, 48], outline=color, width=4)
+        d.rectangle([11, 19, 53, 43], fill=(18, 18, 22))
+        d.ellipse([26, 26, 38, 38], fill=color)
+    return img
+
+
+def _restore_window(icon=None, item=None):
+    try:
+        root.deiconify()
+        root.lift()
+        root.attributes("-topmost", True)
+        root.after(600, lambda: root.attributes("-topmost", False))
+    except Exception:
+        pass
+
+
+def _tray_open_log(icon=None, item=None):
+    path = LOG_HUB.file_path
+    try:
+        if os.path.exists(path):
+            os.startfile(path)
+        else:
+            os.startfile(PROGRAM_DIR)
+    except Exception:
+        pass
+
+
+def _do_quit():
+    try:
+        timer1.cancel()
+    except Exception:
+        pass
+    try:
+        if _tray_icon:
+            _tray_icon.stop()
+    except Exception:
+        pass
+    _release_single_instance()
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
+def _tray_quit(icon=None, item=None):
+    try:
+        root.after(0, _do_quit)
+    except Exception:
+        _do_quit()
+
+
+def _sync_tray_state():
+    global _tray_state, _tray_icon
+    st = 1 if Device_State == 1 else 0
+    if st != _tray_state:
+        _tray_state = st
+        if _tray_icon:
+            try:
+                _tray_icon.icon = _make_tray_image(st == 1)
+                _tray_icon.title = "USB屏幕助手 - " + ("已连接" if st == 1 else "未连接")
+            except Exception:
+                pass
+
+
+def _start_tray():
+    global _tray_icon
+    if not _pystray:
+        print("[提示] 系统托盘组件不可用，窗口仍可正常使用")
+        return
+    try:
+        menu = _pystray.Menu(
+            _pystray.MenuItem("显示主窗口", _restore_window, default=True),
+            _pystray.MenuItem("打开日志文件", _tray_open_log),
+            _pystray.Menu.SEPARATOR,
+            _pystray.MenuItem("退出程序", _tray_quit),
+        )
+        _tray_icon = _pystray.Icon("MSU2Assistant", _make_tray_image(False), "USB屏幕助手", menu=menu)
+        try:
+            _tray_icon.run_detached()
+        except Exception:
+            threading.Thread(target=_tray_icon.run, daemon=True).start()
+        print("[v2.0] 系统托盘已启动")
+    except Exception as exc:
+        print("[提示] 系统托盘启动失败:", exc)
+
+
+def _set_autostart(enable):
+    if not _winreg:
+        return False
+    try:
+        key = _winreg.OpenKey(
+            _winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0, _winreg.KEY_WRITE,
+        )
+        if enable:
+            _winreg.SetValueEx(key, "MSU2Assistant", 0, _winreg.REG_SZ, '"%s"' % sys.executable)
+        else:
+            try:
+                _winreg.DeleteValue(key, "MSU2Assistant")
+            except Exception:
+                pass
+        _winreg.CloseKey(key)
+        return True
+    except Exception:
+        return False
+
 #import numpy as np#使用numpy加速数据处理
 
 class MSN_Device:#定义一个结构体
@@ -1391,124 +1691,282 @@ def show_PC_Screen():#显示照片
             #print("无传输画面")
         time.sleep(0.001)
 
+APP_ROOT = None  # 主窗口全局引用，供托盘回调使用
+LOG_LAST_SEQ = [0]  # 日志页已显示到的序号
+
+
+def _ask_close_action():
+    """首次关闭时询问：最小化到任务栏 / 隐藏到托盘 / 退出。返回选择值。"""
+    choice = [None]
+    dlg = tk.Toplevel(APP_ROOT)
+    dlg.title("关闭方式")
+    dlg.resizable(False, False)
+    dlg.transient(APP_ROOT)
+    try:
+        dlg.grab_set()
+    except Exception:
+        pass
+    tk.Label(dlg, text="关闭主窗口时要怎么做？", font=("Microsoft YaHei", 11)).pack(padx=20, pady=(18, 6))
+    tk.Label(dlg, text="（你的选择会被记住，之后直接照做；可在「设置」页更改）",
+             font=("Microsoft YaHei", 8), fg="gray").pack(padx=20, pady=(0, 12))
+
+    def pick(value):
+        choice[0] = value
+        dlg.destroy()
+
+    tk.Button(dlg, text="最小化到任务栏", width=20,
+              command=lambda: pick("taskbar")).pack(padx=20, pady=4)
+    tk.Button(dlg, text="隐藏到系统托盘（后台继续运行）", width=28,
+              command=lambda: pick("tray")).pack(padx=20, pady=4)
+    tk.Button(dlg, text="直接退出程序", width=20,
+              command=lambda: pick("quit")).pack(padx=20, pady=4)
+    dlg.protocol("WM_DELETE_WINDOW", lambda: pick("tray"))
+    try:
+        dlg.wait_window()
+    except Exception:
+        pass
+    return choice[0]
+
+
+def _on_window_close():
+    """窗口关闭协议：按配置决定最小化 / 隐藏托盘 / 退出；首次询问并记住。"""
+    global SETTINGS
+    action = SETTINGS.get("close_action", "ask")
+    if action == "ask":
+        answer = _ask_close_action()
+        if answer is None:
+            return
+        action = answer
+        SETTINGS["close_action"] = "taskbar" if action == "taskbar" else action
+        save_settings()
+        print("[设置] 关闭方式已记住:", action)
+    if action == "quit":
+        _do_quit()
+    elif action == "tray":
+        APP_ROOT.withdraw()
+        print("[提示] 已隐藏到系统托盘，双击托盘图标可恢复窗口")
+    else:  # taskbar / 默认最小化
+        APP_ROOT.iconify()
+
+
+def _pull_log_to_ui():
+    """从日志中枢拉取新行，追加到日志标签页（在主线程经 after 调用，线程安全）。"""
+    try:
+        recs = LOG_HUB.since(LOG_LAST_SEQ[0])
+        if recs:
+            LOG_LAST_SEQ[0] = recs[-1][0]
+            log_widget = globals().get("LOG_TEXT")
+            if log_widget is not None:
+                log_widget.configure(state="normal")
+                for seq, ts, kind, line in recs:
+                    tag = "err" if kind == "err" else "info"
+                    log_widget.insert(END, "[%s] %s\n" % (ts, line), tag)
+                # 限制日志页行数，防止无限增长（磁盘日志不受影响）
+                if int(log_widget.index("end-1c").split(".")[0]) > 3000:
+                    log_widget.delete("1.0", "1000.0")
+                if SETTINGS.get("auto_scroll_log", True):
+                    log_widget.see(END)
+                log_widget.configure(state="disabled")
+    except Exception:
+        pass
+    try:
+        APP_ROOT.after(200, _pull_log_to_ui)
+    except Exception:
+        pass
+
+
 def UI_Page():#进行图像界面显示
-    global Label1,root,s1,s2,s3,Label2,Label3,Label4,Label5,Label6,Text1
+    global Label1,root,s1,s2,s3,Label2,Label3,Label4,Label5,Label6,Text1,APP_ROOT,LOG_TEXT
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
-    root.title("USB屏幕助手 v1.0.6 修复版")#设置标题
+    APP_ROOT = root
+    root.title("USB屏幕助手 v2.0")#设置标题
     size_show=pyautogui.size()
+    # 标签页需要额外高度，窗口略微加高
+    win_h = Show_H + 150
     Show_X=int(size_show.width/2)-int(Show_W/2)
-    Show_Y=int(size_show.height/2)-int(Show_H/2)
-    root.geometry(str(Show_W)+"x"+str(Show_H)+"+"+str(Show_X)+"+"+str(Show_Y))#主窗口的大小以及在显示器上的位置
-    #创建按键
-    btn1=tk.Button(root,text="上翻页",height=1,width=8)
-    btn1.place(x=400,y=275,anchor="w")#设置位置以及对齐方式
-    btn1.config(command=Page_UP)#连接按键触发事件
-    
-    
-    btn2=tk.Button(root,text="下翻页",height=1,width=8)
-    btn2.place(x=400,y=325,anchor="w")#设置位置以及对齐方式
-    btn2.config(command=Page_Down)#连接按键触发事件
-    
-    btn3=tk.Button(root,text="选择背景图像",height=1,width=12)
-    btn3.place(x=250,y=75,anchor="w")#设置位置以及对齐方式
-    btn3.config(command=Get_Photo_Path1)#连接按键触发事件
-    
-    btn4=tk.Button(root,text="选择闪存固件",height=1,width=12)
-    btn4.place(x=250,y=125,anchor="w")#设置位置以及对齐方式
-    btn4.config(command=Get_Photo_Path2)#连接按键触发事件
-    
-    btn5=tk.Button(root,text="烧写",height=1,width=8)
-    btn5.place(x=400,y=75,anchor="w")#设置位置以及对齐方式
-    btn5.config(command=Writet_Photo_Path1)#连接按键触发事件
-    
-    btn6=tk.Button(root,text="烧写",height=1,width=8)
-    btn6.place(x=400,y=125,anchor="w")#设置位置以及对齐方式
-    btn6.config(command=Writet_Photo_Path2)#连接按键触发事件
-    
-    btn7=tk.Button(root,text="切换显示方向",height=1,width=12)
-    btn7.place(x=250,y=325,anchor="w")#设置位置以及对齐方式
-    btn7.config(command=LCD_Change)#连接按键触发事件
-    
-    
-    
-    
-    
-    btn8=tk.Button(root,text="烧写",height=1,width=8)
-    btn8.place(x=400,y=175,anchor="w")#设置位置以及对齐方式
-    btn8.config(command=Writet_Photo_Path3)#连接按键触发事件
-    
-    btn9=tk.Button(root,text="烧写",height=1,width=8)
-    btn9.place(x=400,y=225,anchor="w")#设置位置以及对齐方式
-    btn9.config(command=Writet_Photo_Path4)#连接按键触发事件
-    
-    btn10=tk.Button(root,text="选择相册图像",height=1,width=12)
-    btn10.place(x=250,y=175,anchor="w")#设置位置以及对齐方式
-    btn10.config(command=Get_Photo_Path3)#连接按键触发事件
-    
-    btn11=tk.Button(root,text="选择动图文件",height=1,width=12)
-    btn11.place(x=250,y=225,anchor="w")#设置位置以及对齐方式
-    btn11.config(command=Get_Photo_Path4)#连接按键触发事件
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    #创建滑块
-    s1=Scale(root, from_=0, to=31,resolution=1,troughcolor='Red',orient=HORIZONTAL)#orient=HORIZONTAL 横向，默认纵向
-    s1.place(x=150,y=25,anchor="w")#W.get()
+    Show_Y=int(size_show.height/2)-int(win_h/2)
+    root.geometry(str(Show_W)+"x"+str(win_h)+"+"+str(Show_X)+"+"+str(Show_Y))#主窗口的大小以及在显示器上的位置
+    root.protocol("WM_DELETE_WINDOW", _on_window_close)
+
+    # ===== 标签页容器 =====
+    notebook = _ttk.Notebook(root)
+    notebook.pack(fill="both", expand=True, padx=4, pady=4)
+    tab_main = tk.Frame(notebook)
+    tab_log = tk.Frame(notebook)
+    tab_set = tk.Frame(notebook)
+    notebook.add(tab_main, text="主控")
+    notebook.add(tab_log, text="日志")
+    notebook.add(tab_set, text="设置")
+
+    # ---------------- 主控页（沿用原布局，父容器改为 tab_main）----------------
+    btn1=tk.Button(tab_main,text="上翻页",height=1,width=8)
+    btn1.place(x=400,y=275,anchor="w")
+    btn1.config(command=Page_UP)
+
+    btn2=tk.Button(tab_main,text="下翻页",height=1,width=8)
+    btn2.place(x=400,y=325,anchor="w")
+    btn2.config(command=Page_Down)
+
+    btn3=tk.Button(tab_main,text="选择背景图像",height=1,width=12)
+    btn3.place(x=250,y=75,anchor="w")
+    btn3.config(command=Get_Photo_Path1)
+
+    btn4=tk.Button(tab_main,text="选择闪存固件",height=1,width=12)
+    btn4.place(x=250,y=125,anchor="w")
+    btn4.config(command=Get_Photo_Path2)
+
+    btn5=tk.Button(tab_main,text="烧写",height=1,width=8)
+    btn5.place(x=400,y=75,anchor="w")
+    btn5.config(command=Writet_Photo_Path1)
+
+    btn6=tk.Button(tab_main,text="烧写",height=1,width=8)
+    btn6.place(x=400,y=125,anchor="w")
+    btn6.config(command=Writet_Photo_Path2)
+
+    btn7=tk.Button(tab_main,text="切换显示方向",height=1,width=12)
+    btn7.place(x=250,y=325,anchor="w")
+    btn7.config(command=LCD_Change)
+
+    btn8=tk.Button(tab_main,text="烧写",height=1,width=8)
+    btn8.place(x=400,y=175,anchor="w")
+    btn8.config(command=Writet_Photo_Path3)
+
+    btn9=tk.Button(tab_main,text="烧写",height=1,width=8)
+    btn9.place(x=400,y=225,anchor="w")
+    btn9.config(command=Writet_Photo_Path4)
+
+    btn10=tk.Button(tab_main,text="选择相册图像",height=1,width=12)
+    btn10.place(x=250,y=175,anchor="w")
+    btn10.config(command=Get_Photo_Path3)
+
+    btn11=tk.Button(tab_main,text="选择动图文件",height=1,width=12)
+    btn11.place(x=250,y=225,anchor="w")
+    btn11.config(command=Get_Photo_Path4)
+
+    s1=Scale(tab_main, from_=0, to=31,resolution=1,troughcolor='Red',orient=HORIZONTAL)
+    s1.place(x=150,y=25,anchor="w")
     s1.set(31)
-    s2=Scale(root, from_=0, to=63,resolution=1,troughcolor='Green',orient=HORIZONTAL)#orient=HORIZONTAL 横向，默认纵向
-    s2.place(x=250,y=25,anchor="w")#W.get()可获取滑块值
+    s2=Scale(tab_main, from_=0, to=63,resolution=1,troughcolor='Green',orient=HORIZONTAL)
+    s2.place(x=250,y=25,anchor="w")
     s2.set(0)
-    s3=Scale(root, from_=0, to=31,resolution=1,troughcolor='Blue',orient=HORIZONTAL)#orient=HORIZONTAL 横向，默认纵向
-    s3.place(x=350,y=25,anchor="w")#W.get()可获取滑块值
+    s3=Scale(tab_main, from_=0, to=31,resolution=1,troughcolor='Blue',orient=HORIZONTAL)
+    s3.place(x=350,y=25,anchor="w")
     s3.set(0)
-    #创建标签
-    Label1=tk.Label(root,text="设备未连接",bg="Red")
-    Label1.place(x=25,y=25,anchor="w")#设置位置以及对齐方式
-    
-    Label2=tk.Label(root,bg="Red",width=2)
-    Label2.place(x=460,y=25,anchor="w")#设置位置以及对齐方式
-    
-    Label3=tk.Label(root,bg="white",width=21)
-    Label3.place(x=5,y=75,anchor="w")#设置位置以及对齐方式
-    
-    Label4=tk.Label(root,bg="white",width=21)
-    Label4.place(x=5,y=125,anchor="w")#设置位置以及对齐方式
-    
-    
-    
-    Label5=tk.Label(root,bg="white",width=21)
-    Label5.place(x=5,y=175,anchor="w")#设置位置以及对齐方式
-    
-    
-    
-    Label6=tk.Label(root,bg="white",width=21)
-    Label6.place(x=5,y=225,anchor="w")#设置位置以及对齐方式
-    
-    
-    
-    #Text_Show=tk.StringVar()
-    #Text_Show.set(0)
-    #创建文本框
-    Text1=tk.Text(root,width=23,height=4)
-    Text1.place(x=5,y=300,anchor="w")#设置位置以及对齐方式
-    #Text1.delete(0,END)
-    #Text1.insert(END,'内容一')#在文本框开始位置插入“内容一”
-    Text1.delete(1.0,END)#清除文本框
+
+    Label1=tk.Label(tab_main,text="设备未连接",bg="Red")
+    Label1.place(x=25,y=25,anchor="w")
+    Label2=tk.Label(tab_main,bg="Red",width=2)
+    Label2.place(x=460,y=25,anchor="w")
+    Label3=tk.Label(tab_main,bg="white",width=21)
+    Label3.place(x=5,y=75,anchor="w")
+    Label4=tk.Label(tab_main,bg="white",width=21)
+    Label4.place(x=5,y=125,anchor="w")
+    Label5=tk.Label(tab_main,bg="white",width=21)
+    Label5.place(x=5,y=175,anchor="w")
+    Label6=tk.Label(tab_main,bg="white",width=21)
+    Label6.place(x=5,y=225,anchor="w")
+
+    Text1=tk.Text(tab_main,width=23,height=4)
+    Text1.place(x=5,y=300,anchor="w")
+    Text1.delete(1.0,END)
+
+    # ---------------- 日志页 ----------------
+    log_bar = tk.Frame(tab_log)
+    log_bar.pack(fill="x", padx=4, pady=4)
+    tk.Label(log_bar, text="运行日志（同时保存到 msu2.log）", font=("Microsoft YaHei", 9, "bold")).pack(side="left")
+    tk.Button(log_bar, text="清空显示", command=lambda: (_clear_log_view())).pack(side="right", padx=2)
+    tk.Button(log_bar, text="打开日志文件", command=lambda: _tray_open_log()).pack(side="right", padx=2)
+    auto_var = tk.IntVar(value=1 if SETTINGS.get("auto_scroll_log", True) else 0)
+
+    def _toggle_auto():
+        SETTINGS["auto_scroll_log"] = bool(auto_var.get())
+        save_settings()
+    tk.Checkbutton(log_bar, text="自动滚动", variable=auto_var, command=_toggle_auto).pack(side="right", padx=6)
+
+    LOG_TEXT = _ScrolledText(tab_log, wrap="word", height=20)
+    LOG_TEXT.pack(fill="both", expand=True, padx=4, pady=4)
+    LOG_TEXT.tag_config("err", foreground="#c0392b")
+    LOG_TEXT.tag_config("info", foreground="#2c3e50")
+    LOG_TEXT.configure(state="disabled")
+    # 把开机以来已产生的日志一次性灌入
+    try:
+        for seq, ts, kind, line in LOG_HUB.since(0):
+            LOG_TEXT.configure(state="normal")
+            LOG_TEXT.insert(END, "[%s] %s\n" % (ts, line), "err" if kind == "err" else "info")
+            LOG_TEXT.configure(state="disabled")
+        LOG_LAST_SEQ[0] = LOG_HUB.seq
+    except Exception:
+        pass
+
+    # ---------------- 设置页 ----------------
+    tk.Label(tab_set, text="设置", font=("Microsoft YaHei", 13, "bold")).pack(anchor="w", padx=12, pady=(14, 8))
+
+    tk.Label(tab_set, text="关闭主窗口时：", font=("Microsoft YaHei", 10)).pack(anchor="w", padx=12)
+    close_var = tk.StringVar(value=SETTINGS.get("close_action", "ask"))
+
+    def _on_close_setting():
+        SETTINGS["close_action"] = close_var.get()
+        save_settings()
+        print("[设置] 关闭方式设为:", close_var.get())
+
+    for txt, val in [
+        ("每次询问我（首次使用推荐）", "ask"),
+        ("最小化到任务栏", "taskbar"),
+        ("隐藏到系统托盘（后台继续运行）", "tray"),
+        ("直接退出程序", "quit"),
+    ]:
+        tk.Radiobutton(tab_set, text=txt, variable=close_var, value=val,
+                       command=_on_close_setting, anchor="w", justify="left").pack(fill="x", padx=26, pady=1)
+
+    tk.Label(tab_set, text="其他：", font=("Microsoft YaHei", 10)).pack(anchor="w", padx=12, pady=(12, 2))
+    auto_start_var = tk.IntVar(value=1 if SETTINGS.get("autostart", False) else 0)
+
+    def _on_autostart():
+        ok = _set_autostart(bool(auto_start_var.get()))
+        SETTINGS["autostart"] = bool(auto_start_var.get()) if ok else False
+        if not ok:
+            auto_start_var.set(0)
+        save_settings()
+        print("[设置] 开机自启:", "开启" if SETTINGS["autostart"] else "关闭")
+
+    tk.Checkbutton(tab_set, text="开机自动启动（写入当前用户启动项）",
+                   variable=auto_start_var, command=_on_autostart, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
+
+    def _on_logfile_toggle():
+        SETTINGS["log_to_file"] = bool(logfile_var.get())
+        save_settings()
+        LOG_HUB.file = None
+        if SETTINGS["log_to_file"]:
+            LOG_HUB._open_log()
+        print("[设置] 日志文件:", "开启" if SETTINGS["log_to_file"] else "关闭")
+
+    logfile_var = tk.IntVar(value=1 if SETTINGS.get("log_to_file", True) else 0)
+    tk.Checkbutton(tab_set, text="日志写入文件（msu2.log，超过2MB自动轮转）",
+                   variable=logfile_var, command=_on_logfile_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
+
+    tk.Button(tab_set, text="打开日志文件", command=lambda: _tray_open_log()).pack(anchor="w", padx=26, pady=6)
+    tk.Label(tab_set, text="配置文件：" + CONFIG_PATH, font=("Microsoft YaHei", 8), fg="gray",
+             wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
+    tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
+             wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.0 · 日志/托盘增强版", font=("Microsoft YaHei", 8),
+             fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
+
+    # 启动日志拉取与系统托盘
+    APP_ROOT.after(200, _pull_log_to_ui)
+    _start_tray()
 
     #进入消息循环
-    
-    
-    
-    
     root.mainloop()
-    
+
+
+def _clear_log_view():
+    log_widget = globals().get("LOG_TEXT")
+    if log_widget is not None:
+        log_widget.configure(state="normal")
+        log_widget.delete("1.0", END)
+        log_widget.configure(state="disabled")
 
 
 
@@ -1723,9 +2181,9 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v1.0.6 (2026-12-12) <<<")
+print("  >>> 程序版本 v2.0 (2026-12-12) · 日志/托盘增强版 <<<")
 print("  >>> 已修复: 串口占用 / str+bytes / key_eff崩溃 / CPU占用 <<<")
-print("  >>> 若你看到的不是 v1.0.6, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
@@ -1789,6 +2247,9 @@ Thread2=threading.Thread(target=UI_Page)
 def main():
     """主入口：启动定时任务与 UI 线程，进入设备监听主循环。"""
     global D
+    if not _acquire_single_instance():
+        print("[错误] 已有另一个 MSU2 助手在运行（防止多开抢占串口），本实例退出。")
+        return
     timer1.start()
     try:
         Thread2.start()
@@ -1796,12 +2257,14 @@ def main():
         print("警告,无法创建用户界面:", exc)
     while True:
         D = D + 1
+        _sync_tray_state()
         if Thread2.is_alive() is False:
             for th in (Thread1, Thread2):
                 stopper = getattr(th, "stop", None)
                 if callable(stopper):
                     try: stopper()
                     except Exception: pass
+            _release_single_instance()
             sys.exit(0)
         if Device_State == 0:
             Get_MSN_Device()

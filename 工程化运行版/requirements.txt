@@ -14,6 +14,10 @@ pyautogui>=0.9.54
 # 图像处理（相册 / 动图 / 字库 / 投屏帧处理）
 Pillow>=10.0.0
 
+# v2.0 新增：系统托盘图标（关闭窗口后后台运行）
+pystray>=0.19.0
+six>=1.16.0
+
 # 说明：
 # - tkinter 为标准库，Windows 自带；Linux 需另装系统包 python3-tk。
 # - 本程序为 Windows 桌面上位机，依赖图形界面与物理串口，建议在 Windows 10/11 上运行。
