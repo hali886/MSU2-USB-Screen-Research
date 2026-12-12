@@ -1657,7 +1657,7 @@ def Get_MSN_Device():#尝试获取MSN设备
             #    print("警告,无法关闭截图线程")
 
 def MSN_Device_1_State_machine():#MSN设备1的循环状态机
-    global machine_model,time_out,key_off,key_on,State_change,s1,s2,s3,color_use,Label2, photo_path1,photo_path2,write_path1,write_path2,LCD_Change_use,LCD_Change_now,write_path3,write_path4,Img_data_use
+    global machine_model,time_out,key_off,key_on,key_eff,State_change,s1,s2,s3,color_use,Label2, photo_path1,photo_path2,write_path1,write_path2,LCD_Change_use,LCD_Change_now,write_path3,write_path4,Img_data_use
     #print("State_machine"+str(machine_model))
     #if write_path1==1:
     if LCD_Change_now!=LCD_Change_use:#显示方向与设置不符合
@@ -1807,6 +1807,7 @@ while(1):
         #print("Waiting")
         elif(Device_State==1):#已检测到设备
             MSN_Device_1_State_machine()
+            time.sleep(0.03)  # [v1.0.5 修复]已连接时轻微节流
         time.sleep(0.01)
             
             #time.sleep(10)
