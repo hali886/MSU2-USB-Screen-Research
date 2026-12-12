@@ -1514,6 +1514,13 @@ def UI_Page():#进行图像界面显示
 
 def Get_MSN_Device():#尝试获取MSN设备
     global Device_State,ADC_det,Thread1,ser,State_change,machine_model,My_MSN_Device,My_MSN_Data,Screen_Error,Label1,LCD_Change_now,Text1
+    # [v1.0.3 修复] 每次检测前先关闭上一轮遗留的串口句柄，防止端口被自身占死
+    _prev = globals().get('ser')
+    try:
+        if _prev is not None and getattr(_prev, 'is_open', False):
+            _prev.close()
+    except Exception:
+        pass
     port_list = list(serial.tools.list_ports.comports())#查询所有串口
     Thread1=threading.Thread(target=Screen_Date_get)
     if len(port_list) == 0:
@@ -1529,41 +1536,69 @@ def Get_MSN_Device():#尝试获取MSN设备
     else:#对串口进行监听，确保其为MSN设备
         My_MSN_Device=[]
         My_MSN_Data=[]
+        found=False
         for i in range(0,len(port_list)):
+            pname = port_list[i].name
+            # [v1.0.3 修复] 打开前先关闭上一个端口的句柄，避免多串口时互相占用
+            try:
+                _p = globals().get('ser')
+                if _p is not None and getattr(_p, 'is_open', False):
+                    _p.close()
+            except Exception:
+                pass
             try:#尝试打开串口
-                ser=serial.Serial(port_list[i].name,19200,timeout =2)#初始化串口连接,初始使用
-            except:#出现异常
-                print(port_list[i].name+'无法打开,请检查是否被其他程序占用');#显示MSN设备数量
-                #ser.close()#将串口关闭，防止下次无法打开
+                ser=serial.Serial(pname,19200,timeout =2)#初始化串口连接,初始使用
+            except Exception as e:#出现异常
+                print(pname+'无法打开,请检查是否被其他程序占用: '+str(e))
                 time.sleep(0.1)
                 continue#执行下一次循环
-            time.sleep(0.25)#理论上MSN设备100ms要发送一次“ MSN01”,在250ms内至少会收到一次
-            recv = SER_Read()
-            if(recv==0):
-                break#退出当前for循环
-            else:
-                recv = recv.decode("latin-1", errors="replace")  # [工程化修复]字节协议#获取串口数据
+            # [v1.0.3 修复] 重试读取广播:设备每100ms发一次“MSN01”，读空不立即放弃
+            recv=b''
+            _got=False
+            for _try in range(8):
+                time.sleep(0.08)
+                _r=SER_Read()
+                if _r==0:
+                    break
+                if isinstance(_r,(bytes,bytearray)) and len(_r)>0:
+                    recv=recv+_r
+                    if len(recv)>5:
+                        _got=True
+                        break
+            if not _got:#该端口读不到有效广播,关闭后检测下一个
+                try:
+                    if getattr(ser,'is_open',False): ser.close()
+                except Exception:
+                    pass
+                continue
+            recv = recv.decode("latin-1", errors="replace")  # [工程化修复]字节协议#获取串口数据
             if(len(recv)>5):#收到6个字符以上数据时才进行解析
                 for n in range(0,len(recv)-5):#逐字解析编码
                     if(ord(recv[n]) == 0):#当前字节为0时进行解析
                         if((recv[n+1] == 'M') and (recv[n+2] == 'S') and (recv[n+3] == 'N')):#确保为MSN设备
                             if((recv[n+4] >= '0') and (recv[n+4] <= '9') and (recv[n+5] >= '0')and (recv[n+5] <= '9')):#确保版本号为数字ASC码
-                                My_MSN_Device.append(MSN_Device((port_list[i].name),(ord(recv[4])-48)*10+(ord(recv[5])-48)))#对MSN设备进行登记
+                                My_MSN_Device.append(MSN_Device((pname),(ord(recv[4])-48)*10+(ord(recv[5])-48)))#对MSN设备进行登记
                                 hex_code=int(0).to_bytes(1,byteorder="little")#可以逐个加入数组
                                 hex_code=hex_code+b'MSNCN'
                                 SER_Write(hex_code)#返回消息
                                 #等待返回消息，确认连接
                                 time.sleep(0.25)#理论上MSN设备100ms要发送一次“ MSN01”,在250ms内至少会收到一次
-                                recv = SER_Read()  # [工程化修复]先判返回值
-                                if recv == 0 or len(recv) < 6:
-                                    print("MSN设备响应异常,请检查连接是否正常")
-                                    break
-                                recv = recv.decode("latin-1", errors="replace")
-                                if((ord(recv[0]) == 0) and (recv[1] == 'M') and (recv[2] == 'S') and (recv[3] == 'N') and (recv[4] == 'C') and (recv[5] == 'N')):#确保为MSN设备
-                                    print('MSN设备'+str(len(My_MSN_Device))+'——'+port_list[i].name+'连接完成');#显示MSN设备数量
+                                ack = SER_Read()  # [工程化修复]先判返回值
+                                ack = ack.decode("latin-1", errors="replace") if isinstance(ack,(bytes,bytearray)) else ''
+                                if(len(ack)>=6 and (ord(ack[0]) == 0) and (ack[1] == 'M') and (ack[2] == 'S') and (ack[3] == 'N') and (ack[4] == 'C') and (ack[5] == 'N')):
+                                    print('MSN设备'+str(len(My_MSN_Device))+'——'+pname+'连接完成')
                                 else:
-                                    print('MSN设备'+str(len(My_MSN_Device))+'无法连接,请检查连接是否正常');#显示MSN设备数量
+                                    print('MSN设备'+str(len(My_MSN_Device))+'——'+pname+'已识别,等待数据同步')
+                                found=True
                                 break#退出当前for循环
+            if not found:#非MSN端口或未识别,关闭句柄继续
+                try:
+                    if getattr(ser,'is_open',False): ser.close()
+                except Exception:
+                    pass
+            else:
+                break#找到设备,保持ser打开
+        print('[诊断] 扫描串口 %d 个,识别MSN设备 %d 个'%(len(port_list),len(My_MSN_Device)))
         print('MSN设备数量为'+str(len(My_MSN_Device))+'个');#显示MSN设备数量
         if(len(My_MSN_Device)>=1):
             Device_State=1#可以正常连接
@@ -1763,6 +1798,7 @@ def main():
             sys.exit(0)
         if Device_State == 0:
             Get_MSN_Device()
+            time.sleep(0.4)  # 未连接时降低扫描频率,避免反复开关串口导致端口占用
         elif Device_State == 1:
             MSN_Device_1_State_machine()
         time.sleep(0.01)  # 让出CPU
