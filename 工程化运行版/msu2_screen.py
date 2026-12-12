@@ -1,4 +1,11 @@
 # -*- coding: UTF-8 -*-
+import sys as _sys
+try:
+    if hasattr(_sys.stdout,"reconfigure"): _sys.stdout.reconfigure(encoding="utf-8",errors="replace")
+    if hasattr(_sys.stderr,"reconfigure"): _sys.stderr.reconfigure(encoding="utf-8",errors="replace")
+except Exception:
+    pass
+
 import serial#引入串口库（需要额外安装）
 import serial.tools.list_ports
 import time#引入延时库
@@ -223,18 +230,18 @@ def Writet_Photo_Path4():#写入文件
         
 def Page_UP():#上一页
     global State_change,machine_model
-    State_machine=State_machine+1
+    machine_model=machine_model+1
     State_change=1
-    if State_machine>5:
-        State_machine=0
+    if machine_model>5:
+        machine_model=0
     
 
 def Page_Down():#下一页
     global State_change,machine_model
-    State_machine=State_machine-1
+    machine_model=machine_model-1
     State_change=1
-    if State_machine<0:
-        State_machine=5
+    if machine_model<0:
+        machine_model=5
         
 def LCD_Change():#切换显示方向
     global LCD_Change_use
@@ -1509,7 +1516,7 @@ def Get_MSN_Device():#尝试获取MSN设备
             if(recv==0):
                 break#退出当前for循环
             else:
-                recv = recv.decode("latin-1", errors="replace")  # [工程化修复] 握手为逐字节协议, gbk 变长编码会导致字节索引错位/解码异常
+                recv = recv.decode("latin-1", errors="replace")  # [工程化修复]字节协议#获取串口数据
             if(len(recv)>5):#收到6个字符以上数据时才进行解析
                 for n in range(0,len(recv)-5):#逐字解析编码
                     if(ord(recv[n]) == 0):#当前字节为0时进行解析
@@ -1521,7 +1528,7 @@ def Get_MSN_Device():#尝试获取MSN设备
                                 SER_Write(hex_code)#返回消息
                                 #等待返回消息，确认连接
                                 time.sleep(0.25)#理论上MSN设备100ms要发送一次“ MSN01”,在250ms内至少会收到一次
-                                recv = SER_Read()  # [工程化修复] 先判返回值, 避免 0.decode() 崩溃
+                                recv = SER_Read()  # [工程化修复]先判返回值
                                 if recv == 0 or len(recv) < 6:
                                     print("MSN设备响应异常,请检查连接是否正常")
                                     break
@@ -1535,7 +1542,7 @@ def Get_MSN_Device():#尝试获取MSN设备
         if(len(My_MSN_Device)>=1):
             Device_State=1#可以正常连接
             State_change=1#状态发生变化
-            #State_machine=5#定义初始状态(保留上一次的状态)
+            #machine_model=5#定义初始状态(保留上一次的状态)
             Screen_Error=0
             Read_M_SFR_Data(256)#读取u8在0x0100之后的128字节
             Print_MSN_Data()#解析字节中的数据格式
@@ -1590,7 +1597,7 @@ def Get_MSN_Device():#尝试获取MSN设备
 
 def MSN_Device_1_State_machine():#MSN设备1的循环状态机
     global machine_model,time_out,key_off,key_on,State_change,s1,s2,s3,color_use,Label2, photo_path1,photo_path2,write_path1,write_path2,LCD_Change_use,LCD_Change_now,write_path3,write_path4,Img_data_use
-    #print("State_machine"+str(State_machine))
+    #print("State_machine"+str(machine_model))
     #if write_path1==1:
     if LCD_Change_now!=LCD_Change_use:#显示方向与设置不符合
         LCD_Change_now=LCD_Change_use
@@ -1629,41 +1636,38 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
             key_on=0
         if(key_eff==1):
             key_eff=0
-            State_machine=State_machine+1
-            if(State_machine>5):
-                State_machine=0
+            machine_model=machine_model+1
+            if(machine_model>5):
+                machine_model=0
             State_change=1
-    elif(State_machine==0):
+    elif(machine_model==0):
         show_gif()
-    elif(State_machine==1):
+    elif(machine_model==1):
         show_PC_state(BLUE,BLACK)
-    elif(State_machine==2):
+    elif(machine_model==2):
         color_now=int(s1.get())*2048+int(s2.get())*32+int(s3.get())
         if color_now!=color_use:
             color_use=color_now
             State_change=1
             
         show_PC_state(color_use,BLACK)
-    elif(State_machine==3):
+    elif(machine_model==3):
         show_Photo1()
-    elif(State_machine==4):
+    elif(machine_model==4):
         show_PC_time()
-    elif(State_machine==5):
+    elif(machine_model==5):
         show_PC_Screen()
         
 
 
-# [工程化修复] 原版模块级直接采集硬件信息；在无电池/无 cpu_freq 的机器
-# （台式机、容器、部分 Linux）会抛 FileNotFoundError / AttributeError 导致启动失败。
-# 这里做容错降级，保证任何环境都能 import 并运行。
+# [工程化修复] 硬件信息采集容错
 try:
     print("该设备具有" + str(psutil.cpu_count(logical=False)) + "个内核和" + str(psutil.cpu_count()) + "个逻辑处理器")
-    _freq = psutil.cpu_freq()
-    print("该CPU主频为" + str(round(_freq.current / 1000, 1) if _freq else 0.0) + "GHZ")
+    _f = psutil.cpu_freq(); print("该CPU主频为" + str(round(_f.current/1000,1) if _f else 0.0) + "GHZ")
     print("当前CPU占用率为" + str(psutil.cpu_percent()) + "%")
-    _mem = psutil.virtual_memory()
-    print("该设备具有" + str(round(_mem.total / (1024 * 1024 * 1024))) + "GB的内存")
-    print("当前内存占用率为" + str(_mem.percent) + "%")
+    _m = psutil.virtual_memory()
+    print("该设备具有" + str(round(_m.total/(1024*1024*1024))) + "GB的内存")
+    print("当前内存占用率为" + str(_m.percent) + "%")
     print("开始运行时间" + datetime.fromtimestamp(psutil.boot_time()).strftime("%Y-%m-%d %H:%M:%S"))
 except Exception as _e:
     print("硬件信息采集跳过:", _e)
@@ -1715,35 +1719,27 @@ Thread2=threading.Thread(target=UI_Page)
 
 
 def main():
-    """程序主入口：启动定时任务与界面线程，进入设备监听主循环。
-
-    原版为模块级裸代码（import 即启动），工程化后纳入 main() 保护。
-    """
+    """主入口：启动定时任务与 UI 线程，进入设备监听主循环。"""
     global D
-    timer1.start()  # 开启 0.2s 周期定时器（超时检测）
+    timer1.start()
     try:
-        Thread2.start()  # 启动 UI 线程
+        Thread2.start()
     except Exception as exc:
         print("警告,无法创建用户界面:", exc)
-
     while True:
         D = D + 1
-        if Thread2.is_alive() is False:  # 界面窗口被关闭 -> 退出
-            # 标准 threading.Thread 无 stop(); 原版调用会被 except 吞掉。
+        if Thread2.is_alive() is False:
             for th in (Thread1, Thread2):
-                stopper = getattr(th, 'stop', None)
+                stopper = getattr(th, "stop", None)
                 if callable(stopper):
-                    try:
-                        stopper()
-                    except Exception:
-                        pass
+                    try: stopper()
+                    except Exception: pass
             sys.exit(0)
-        if Device_State == 0:             # 未检测到设备 -> 尝试发现
+        if Device_State == 0:
             Get_MSN_Device()
-        elif Device_State == 1:           # 已连接 -> 运行状态机
+        elif Device_State == 1:
             MSN_Device_1_State_machine()
-        time.sleep(0.01)  # [工程化修复] 让出 CPU，避免原版死循环占满单核
-
+        time.sleep(0.01)  # 让出CPU
 
 if __name__ == "__main__":
     main()

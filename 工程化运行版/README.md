@@ -24,6 +24,7 @@ python msu2_screen.py
 | 4 | 主循环 | `while(1)` 无休眠，空转占满一个 CPU 核 | 循环末尾 `time.sleep(0.01)` |
 | 5 | 线程退出 | 原版 `Thread.stop()` 标准库不存在（被 `except` 吞掉） | 改为 `getattr(th, 'stop', None)` 兼容写法并注释说明 |
 | 6 | 模块级硬件信息采集 | `psutil.sensors_battery()` 在无电池机器/容器抛 `FileNotFoundError`；`cpu_freq()` 可能为 `None` | 整段加容错降级，无电池/无频率也能正常启动 |
+| 7 | **翻页致命 bug**（实机发现） | `Page_UP`/`Page_Down`/主状态机读写 `State_machine`，但全文件从未初始化它，`global` 声明的却是 `machine_model`——点翻页即抛 `UnboundLocalError` | 将三处函数体的 `State_machine` 统一改为已初始化的 `machine_model`，翻页循环实测 0~5 正常 |
 
 **其余 60 个函数经字节码逐指令比对，与官方原版完全一致**，未改动任何业务逻辑。已实测：模块可正常 `import`、**不自动启动线程**（`__main__` 保护生效）。
 
