@@ -70,7 +70,7 @@ SMTC_ENABLED = [True]  # 可在设置页关闭
 
 
 def _await_winrt(op, timeout=5.0):
-    """[v2.4.1] 兼容不同 winsdk/winrt 版本的异步操作等待。
+    """[v2.4.2] 兼容不同 winsdk/winrt 版本的异步操作等待。
 
     - 老版 winsdk: IAsyncOperation 被扩展了 .get()，同步阻塞返回。
     - 新版 winrt/winsdk: IAsyncOperation 实现 __await__，没有 .get()，
@@ -108,6 +108,19 @@ def _await_winrt(op, timeout=5.0):
                 loop.close()
     except Exception:
         return None
+
+
+def _sattr(obj, name, default=""):
+    """[v2.4.2] 安全读取 winsdk 对象属性。
+
+    不同 winsdk/winrt 版本的媒体属性对象字段不一致（例如新版没有 album），
+    直接 obj.album 会抛 AttributeError 让整个读取线程中断。这里统一兜底。
+    """
+    try:
+        v = getattr(obj, name, default)
+        return default if v is None else v
+    except Exception:
+        return default
 
 
 def _smtc_stream_to_image(thumbref):
@@ -170,16 +183,12 @@ def _smtc_poll_loop():
                     p = _await_winrt(s.try_get_media_properties_async())
                 except Exception:
                     continue
-                t = (p.title or "").strip() if p else ""
-                a = (p.artist or "").strip() if p else ""
-                src = ""
-                try:
-                    src = str(s.source_app_user_model_id or "")
-                except Exception:
-                    pass
+                t = str(_sattr(p, "title", "")).strip()
+                a = str(_sattr(p, "artist", "")).strip()
+                src = str(_sattr(s, "source_app_user_model_id", ""))
                 st = ""
                 try:
-                    st = str(s.get_playback_info().playback_status)
+                    st = str(_sattr(s.get_playback_info(), "playback_status", ""))
                 except Exception:
                     pass
                 # 评分：正在播放 +3,有标题 +2,有歌手 +1,是 current +1
@@ -220,32 +229,36 @@ def _smtc_poll_loop():
                 continue
 
             sess, props = best
-            title = (props.title or "") if props else ""
-            artist = (props.artist or "") if props else ""
-            album = (props.album or "").strip() if props else ""
+            title = str(_sattr(props, "title", ""))
+            artist = str(_sattr(props, "artist", ""))
+            # [v2.4.2] 新版 winsdk 的媒体属性对象可能没有 album 字段,
+            # 用 _sattr 兜底,避免 AttributeError 中断整个读取(诊断里曾报此错)
+            album = str(_sattr(props, "album", "")).strip()
             status = ""
             position = duration = 0.0
             try:
-                status = str(sess.get_playback_info().playback_status)
+                status = str(_sattr(sess.get_playback_info(), "playback_status", ""))
             except Exception:
                 pass
             try:
                 tl = sess.get_timeline_properties()
-                position = tl.position.total_seconds()
-                duration = tl.end_time.total_seconds()
+                if tl is not None:
+                    _p = getattr(tl, "position", None)
+                    _e = getattr(tl, "end_time", None)
+                    if _p is not None and hasattr(_p, "total_seconds"):
+                        position = float(_p.total_seconds())
+                    if _e is not None and hasattr(_e, "total_seconds"):
+                        duration = float(_e.total_seconds())
             except Exception:
                 pass
             cover = None
             try:
-                if props is not None and props.thumbnail is not None:
-                    cover = _smtc_stream_to_image(props.thumbnail)
+                thumb = _sattr(props, "thumbnail", None)
+                if thumb is not None:
+                    cover = _smtc_stream_to_image(thumb)
             except Exception:
                 pass
-            chosen = ""
-            try:
-                chosen = str(sess.source_app_user_model_id or "")
-            except Exception:
-                pass
+            chosen = str(_sattr(sess, "source_app_user_model_id", ""))
             with _smtc_lock:
                 SMTC_STATE.update(title=title, artist=artist, album=album,
                                   status=status, position=position,
@@ -1066,17 +1079,26 @@ def SER_Read():
 # 且一旦设备始终不回就永久假死。这里改为短 sleep 轮询 + 超时返回，既不空转也不会卡死。
 def _SER_Wait_ACK(timeout=5.0):
     global Device_State
+    # [v2.4.2 关键修复] 严格对齐官方的 ser.read(ser.in_waiting) 语义：
+    # 官方每写一页后 while 等 in_waiting>0，然后一次性 read(in_waiting) 读走
+    # 全部响应字节。之前版本用 read(max(1,in_waiting))：in_waiting=0 时 read(1)
+    # 会在 timeout=2 下阻塞 2 秒，且只读 1 字节——残留字节被下一页误当 ACK，
+    # 造成逐页 ACK 错位、设备未处理完就写下一页 → 烧录数据错位 → 动图还是旧图、
+    # 背景页数据错乱。这里改为只在 in_waiting>0 时 read(in_waiting) 一次读净，
+    # 既保留官方时序，又用 sleep 防 CPU 空转、用总超时防假死。
     t0 = time.time()
     while True:
         try:
-            recv = ser.read(max(1, ser.in_waiting))
+            n = ser.in_waiting
+            if n > 0:
+                recv = ser.read(n)  # 与官方一致：一次读走全部待读字节
+                if recv:
+                    return True
         except Exception:
             Device_State = 0
             try: ser.close()
             except Exception: pass
             return False
-        if recv:
-            return True
         if time.time() - t0 > timeout:
             print('[警告] 等待设备响应超时(%.1fs),请检查连接或设备是否繁忙' % timeout)
             return False
@@ -1334,8 +1356,14 @@ def Erase_Flash_page(add,size):#清空指定区域的内存
     hex_use.append((size%65536)//256)#Data1
     hex_use.append((size%65536)%256)#Data2
     SER_Write(hex_use)#发出指令
-    #等待收回信息 [v2.1 修复]带超时保护的等待,避免空转假死
-    _SER_Wait_ACK(8.0)  # 擦除耗时较长,给更长超时
+    # [v2.4.2 关键修复] 擦除 3600 页(900KB)耗时较长,官方源码在此处 while(1)
+    # 一直等到设备回响应为止——绝不能超时后继续执行！否则擦除未完成就写入,
+    # Flash 未擦除区域只能 1->0 无法覆盖旧数据 → 烧完仍是旧动图、断电也不更新。
+    # 这里给 60 秒充足超时,并明确记录;超时则停止本页写入,避免写入无效数据。
+    _ok = _SER_Wait_ACK(60.0)
+    if not _ok:
+        print('[警告] 擦除响应超时! Flash 可能未擦净,继续写入可能失败。建议重试烧录。')
+    return _ok
 
 def Read_Flash_byte(add):#读取指定地址的数值
     hex_use=bytearray()#空数组
@@ -2262,10 +2290,10 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.4.1")#设置标题
+    root.title("USB屏幕助手 v2.4.2")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮需要额外高度，窗口加高
-    win_h = Show_H + 205
+    win_h = Show_H + 225
     Show_X=int(size_show.width/2)-int(Show_W/2)
     Show_Y=int(size_show.height/2)-int(win_h/2)
     root.geometry(str(Show_W)+"x"+str(win_h)+"+"+str(Show_X)+"+"+str(Show_Y))#主窗口的大小以及在显示器上的位置
@@ -2290,7 +2318,7 @@ def UI_Page():#进行图像界面显示
     btn2.place(x=400,y=325,anchor="w")
     btn2.config(command=Page_Down)
 
-    btn3=tk.Button(tab_main,text="选择背景图像",height=1,width=12)
+    btn3=tk.Button(tab_main,text="时钟背景图(3826)",height=1,width=14)
     btn3.place(x=250,y=75,anchor="w")
     btn3.config(command=Get_Photo_Path1)
 
@@ -2318,7 +2346,7 @@ def UI_Page():#进行图像界面显示
     btn9.place(x=400,y=225,anchor="w")
     btn9.config(command=Writet_Photo_Path4)
 
-    btn10=tk.Button(tab_main,text="选择相册图像",height=1,width=12)
+    btn10=tk.Button(tab_main,text="相册背景图(3926)",height=1,width=14)
     btn10.place(x=250,y=175,anchor="w")
     btn10.config(command=Get_Photo_Path3)
 
@@ -2356,7 +2384,7 @@ def UI_Page():#进行图像界面显示
     # [v2.2 新增] 底部"直接选择页面"：7 个按钮一键跳转，当前页高亮
     global PAGE_BTNS,PAGE_STATUS_VAR
     page_frame=tk.LabelFrame(tab_main,text="直接选择页面",font=("Microsoft YaHei",8))
-    page_frame.place(x=5,y=385,anchor="w",width=488,height=76)
+    page_frame.place(x=5,y=385,anchor="w",width=488,height=92)
     PAGE_BTNS=[]
     for i,nm in enumerate(PAGE_NAMES):
         col=i%4; row=i//4
@@ -2475,7 +2503,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.4.1 · SMTC接口修复版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.4.2 · 动图烧录时序修复版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2726,11 +2754,12 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.4.1 (2026-12-13) · SMTC接口修复版 <<<")
-print("  >>> 修复: SMTC异步接口 —— 兼容新版winsdk的__await__(不再只依赖.get()) <<<")
-print("  >>> 解决: 诊断报'IAsyncOperation object has no attribute get' <<<")
-print("  >>> 保留: 遍历会话找网易云 / SMTC诊断 / 退出无残留 / 动图自检 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.4.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 程序版本 v2.4.2 (2026-12-13) · 动图烧录时序修复版 <<<")
+print("  >>> 修复1: 动图烧录ACK错位 —— 对齐官方read(in_waiting),擦除超时延至60s <<<")
+print("  >>> 修复2: SMTC属性兼容 —— 新版winsdk无album字段,全部安全读取不再崩 <<<")
+print("  >>> 修复3: 背景按钮标清时钟(3826)/相册(3926) / 页面状态行显示全 <<<")
+print("  >>> 保留: 遍历会话找网易云 / SMTC诊断 / 退出无残留 / 页面直选 <<<")
+print("  >>> 若你看到的不是 v2.4.2, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
