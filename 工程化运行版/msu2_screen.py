@@ -73,6 +73,7 @@ SMTC_DIAG = [""]  # 最近一次诊断文本（设置页/日志可查）
 _smtc_lock = threading.Lock()
 SMTC_ENABLED = [True]  # 可在设置页关闭
 _last_smtc_title = [""]  # [v2.6.1] 上次SMTC标题，用于封面诊断只在换歌时打印
+_smtc_cover_try = [0]    # [v2.6.2] 当前歌曲已尝试读取SMTC封面的次数（限流，避免日志刷爆）
 
 # ============================================================
 # [v2.6 新增] 音乐播放器状态：三子页 / 自动轮播 / 唱片旋转 / 切页动画 / 歌词校准
@@ -92,6 +93,10 @@ PLAYER_STATE = {
     "src": "smtc",         # 歌名来源：smtc / window
     "title": "",           # 当前曲名（用于检测换歌）
     "win_start": 0.0,      # 窗口兜底时的本地进度起点
+    # [v2.6.2] 歌词进度估算：网易云 SMTC 常不给 position，本地累加让歌词滚动
+    "pos_title": "",       # 当前进度对应的曲名（换歌重置）
+    "pos_base": 0.0,       # 进度基准秒
+    "pos_base_t": 0.0,     # 设定基准的时刻
 }
 _player_lock = threading.Lock()
 LYRIC_OFFSET = [0.0]               # 当前生效的歌词时间偏移（秒，+ 表示歌词延后）
@@ -155,28 +160,38 @@ def _sattr(obj, name, default=""):
         return default
 
 
-def _smtc_stream_to_image(thumbref):
-    """把 SMTC 的封面流引用转成 PIL Image。失败返回 None（带诊断日志）。"""
+def _smtc_stream_to_image(thumbref, verbose=True):
+    """把 SMTC 的封面流引用转成 PIL Image。失败返回 None。
+       [v2.6.2] 修复 read_bytes 在新版 winsdk 需 bytearray 输出缓冲的问题；
+       verbose=False 时限流日志（同一首歌失败只打一次，避免刷爆日志页）。"""
     try:
         stream = _await_winrt(thumbref.open_read_async())
         if stream is None:
-            print("[SMTC封面] open_read_async 返回空")
+            if verbose: print("[SMTC封面] open_read_async 返回空")
             return None
         sz = int(stream.size)
         if sz <= 0 or sz > 8 * 1024 * 1024:
-            print("[SMTC封面] 流大小异常: %d" % sz)
+            if verbose: print("[SMTC封面] 流大小异常: %d" % sz)
             return None
         from winsdk.windows.storage.streams import DataReader
         reader = DataReader(stream)
-        if _await_winrt(reader.load_async(sz)) is None and sz > 0:
-            # load_async 有些版本返回 None 也是正常完成,不据此放弃
-            pass
-        data = bytes(reader.read_bytes(sz))
+        _await_winrt(reader.load_async(sz))
+        # [v2.6.2 修复] 新版 winsdk 的 read_bytes(length) 返回 int(读取字节数),
+        # 数据需经 bytearray 输出缓冲; 老版则直接返回 bytes。两种都兼容。
+        try:
+            buf = bytearray(sz)
+            reader.read_bytes(buf)          # 新版：填充 buf
+            data = bytes(buf)
+        except TypeError:
+            data = bytes(reader.read_bytes(sz))  # 老版：直接返回 bytes
+        if not data:
+            if verbose: print("[SMTC封面] 读到空数据")
+            return None
         im = Image.open(_io.BytesIO(data)).convert("RGB")
-        print("[SMTC封面] 读取成功 %dx%d" % im.size)
+        if verbose: print("[SMTC封面] 读取成功 %dx%d" % im.size)
         return im
     except Exception as _e:
-        print("[SMTC封面] 读取失败: %s" % _e)
+        if verbose: print("[SMTC封面] 读取失败: %s" % _e)
         return None
 
 
@@ -296,14 +311,24 @@ def _smtc_poll_loop():
             except Exception:
                 pass
             cover = None
+            # [v2.6.2] 换歌重置封面尝试计数；同一首歌最多读 SMTC 封面 3 次，
+            # 且只在第 1 次打印日志——避免失败时每 1.5 秒刷一行把日志页刷爆。
+            if title != _last_smtc_title[0]:
+                _smtc_cover_try[0] = 0
             try:
                 thumb = _sattr(props, "thumbnail", None)
                 if thumb is not None:
-                    cover = _smtc_stream_to_image(thumb)
-                elif title != _last_smtc_title[0]:
+                    if _smtc_cover_try[0] < 3:
+                        _smtc_cover_try[0] += 1
+                        cover = _smtc_stream_to_image(thumb, verbose=(_smtc_cover_try[0] == 1))
+                    # 超过 3 次不再读 SMTC 封面，cover 留空，由 show_PC_Music 走缓存/API 兜底
+                elif _smtc_cover_try[0] == 0:
                     print("[SMTC封面] 该会话未提供 thumbnail（网易云新版常见，将走API缓存兜底）")
+                    _smtc_cover_try[0] = 3
             except Exception as _e:
-                print("[SMTC封面] 取 thumbnail 异常: %s" % _e)
+                if _smtc_cover_try[0] <= 1:
+                    print("[SMTC封面] 取 thumbnail 异常: %s" % _e)
+                    _smtc_cover_try[0] = 1
             _last_smtc_title[0] = title
             chosen = str(_sattr(sess, "source_app_user_model_id", ""))
             with _smtc_lock:
@@ -562,6 +587,38 @@ def _load_lyric_for(title, artist):
     if found_rows:
         print("[歌词] 已加载《%s》歌词 %d 行" % (title, len(found_rows)))
     return found_rows
+
+
+def _effective_position(title, status, smtc_pos, duration):
+    """[v2.6.2] 估算真实播放进度（秒）：
+       - SMTC 给了有效 position(>0) 就直接用（网易云有时给、有时不给）；
+       - SMTC 不给(position<=0) 时本地按播放状态累加：播放走、暂停停、换歌归零。
+       这样即使网易云不暴露 timeline，歌词也能随播放滚动，而不是永远停第一行。"""
+    now = time.time()
+    playing = "PLAYING" in (status or "").upper()
+    with _player_lock:
+        # 换歌：进度归零，重新起算
+        if title != PLAYER_STATE.get("pos_title"):
+            PLAYER_STATE["pos_title"] = title
+            PLAYER_STATE["pos_base"] = float(smtc_pos or 0.0)
+            PLAYER_STATE["pos_base_t"] = now
+            return PLAYER_STATE["pos_base"]
+
+        sp = float(smtc_pos or 0.0)
+        base = float(PLAYER_STATE.get("pos_base", 0.0))
+        bt = float(PLAYER_STATE.get("pos_base_t", now))
+        # SMTC 给了真实进度且与本地估算偏差较大（>1.5s，含拖动进度条），以 SMTC 为准
+        local_est = base + (now - bt) if playing else base
+        if sp > 0.0 and abs(sp - local_est) > 1.5:
+            base, bt = sp, now
+            PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = base, bt
+            return sp
+        # 无真实进度或偏差小：本地累加（播放走、暂停停）
+        if sp > 0.0 and not playing:
+            return sp  # 暂停且有真实进度，冻结在真实值
+        if playing:
+            return base + (now - bt)
+        return base
 
 
 def _current_lyric(title, artist, position):
@@ -873,12 +930,12 @@ def _draw_vinyl(im, draw, snap, angle, playing, cx, cy, R, theme):
     for rr in range(R - 4, 13, -4):
         shade = 26 + ((R - rr) % 3) * 4
         draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=(shade, shade, shade + 4), width=1)
-    # 中心标签（主题色）
-    LR = max(12, int(R * 0.42))
+    # 中心标签（主题色）—— [v2.6.2] 放大中心标签与封面，让封面更清楚
+    LR = max(14, int(R * 0.50))
     draw.ellipse([cx - LR, cy - LR, cx + LR, cy + LR], fill=theme, outline=(255, 255, 255), width=1)
     # 旋转封面（圆形裁剪，随唱片转动；暂停时 angle 不变即为停止）
     cover = snap.get("cover")
-    cs = max(18, int(LR * 1.7))
+    cs = max(22, int(LR * 1.85))
     if cover is not None:
         try:
             c = cover.copy().convert("RGBA").resize((cs, cs))
@@ -1083,13 +1140,16 @@ def show_PC_Music():
         if title:
             _api_fetch_async(title, artist)
 
+    # [v2.6.2] 估算真实进度：SMTC 有真实 position 就用，没有就本地累加（网易云常不给）
+    eff_pos = _effective_position(title, snap.get("status", ""),
+                                  snap.get("position", 0.0), snap.get("duration", 0.0))
+    snap["position"] = eff_pos  # 进度条也用估算值，随播放推进
     # 本地歌词同步：应用当前歌曲的时间偏移（+ 表示歌词延后）
     try:
         off = LYRIC_OFFSETS.get(_sanitize_filename(title).lower() + "|" +
                                 _sanitize_filename(artist).lower(), 0.0)
         LYRIC_OFFSET[0] = off
-        _p, _c, _n = _current_lyric(title, artist,
-                                     max(0.0, (snap.get("position", 0.0) or 0.0) - off))
+        _p, _c, _n = _current_lyric(title, artist, max(0.0, eff_pos - off))
         snap["lyric_prev"], snap["lyric_cur"], snap["lyric_next"] = _p or "", _c or "", _n or ""
     except Exception:
         pass
@@ -3114,7 +3174,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.1")#设置标题
+    root.title("USB屏幕助手 v2.6.2")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
     win_h = Show_H + 300
@@ -3393,7 +3453,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.1 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.2 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -3646,14 +3706,15 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.1 (2026-12-14) · 音乐封面/歌词修复版 <<<")
+print("  >>> 程序版本 v2.6.2 (2026-12-14) · 封面放大+歌词滚动+日志限流 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
+print("  >>> v2.6.2: 封面放大 / 歌词本地进度滚动(网易云无timeline也动) / SMTC封面日志限流(每歌最多3次) <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.2, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
