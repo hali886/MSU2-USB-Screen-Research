@@ -828,7 +828,7 @@ def Page_UP():#上一页
     global State_change,machine_model
     machine_model=machine_model+1
     State_change=1
-    if machine_model>5:
+    if machine_model>6:  # [v2.1.1 修复] 同步状态机翻页上限,使按钮也能翻到音乐页(第6页)
         machine_model=0
     
 
@@ -837,7 +837,7 @@ def Page_Down():#下一页
     machine_model=machine_model-1
     State_change=1
     if machine_model<0:
-        machine_model=5
+        machine_model=6  # [v2.1.1 修复] 同上,回绕到音乐页(第6页)
         
 def LCD_Change():#切换显示方向
     global LCD_Change_use
@@ -2079,7 +2079,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.1.0")#设置标题
+    root.title("USB屏幕助手 v2.1.1")#设置标题
     size_show=pyautogui.size()
     # 标签页需要额外高度，窗口略微加高
     win_h = Show_H + 150
@@ -2257,7 +2257,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.1.0 · 音乐页版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.1.1 · 音乐页版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2490,9 +2490,9 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.1.0 (2026-12-13) · 音乐页/烧录进度 <<<")
-print("  >>> 新增: SMTC音乐页(第7页) / 烧录进度提示 / 超时保护 <<<")
-print("  >>> 若你看到的不是 v2.1.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 程序版本 v2.1.1 (2026-12-13) · 音乐页/烧录进度 <<<")
+print("  >>> 修复: 上一页/下一页按钮现也可翻到音乐页(第7页) <<<")
+print("  >>> 若你看到的不是 v2.1.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
