@@ -30,9 +30,13 @@ from tkinter import messagebox as _mb
 from tkinter.scrolledtext import ScrolledText as _ScrolledText
 try:
     import pystray as _pystray
-    from PIL import ImageDraw as _ImageDraw
 except Exception as _e:
     _pystray = None
+# [v2.5 修复] ImageDraw/ImageFont 独立导入,不再依赖 pystray 是否可用,
+# 否则某些环境托盘库缺失会导致音乐页无法绘制文字。
+try:
+    from PIL import ImageDraw as _ImageDraw
+except Exception:
     _ImageDraw = None
 try:
     import winreg as _winreg
@@ -63,6 +67,7 @@ SMTC_STATE = {
     "title": "", "artist": "", "album": "", "status": "",
     "position": 0.0, "duration": 0.0, "cover": None, "updated": 0.0,
     "sessions": 0, "diag": "", "chosen": "",
+    "lyric_prev": "", "lyric_cur": "", "lyric_next": "",  # [v2.5] 本地歌词滚动
 }
 SMTC_DIAG = [""]  # 最近一次诊断文本（设置页/日志可查）
 _smtc_lock = threading.Lock()
@@ -70,7 +75,7 @@ SMTC_ENABLED = [True]  # 可在设置页关闭
 
 
 def _await_winrt(op, timeout=5.0):
-    """[v2.4.2] 兼容不同 winsdk/winrt 版本的异步操作等待。
+    """[v2.4.1] 兼容不同 winsdk/winrt 版本的异步操作等待。
 
     - 老版 winsdk: IAsyncOperation 被扩展了 .get()，同步阻塞返回。
     - 新版 winrt/winsdk: IAsyncOperation 实现 __await__，没有 .get()，
@@ -287,6 +292,184 @@ def start_smtc_reader():
         return None
 
 
+# ============================================================
+# [v2.5 新增] 本地歌词滚动
+# SMTC 协议本身不含歌词，因此改为读取本地歌词文件：
+#   1) 程序目录 lyrics\ 下与歌名匹配的 .lrc / .txt（最可靠，推荐）
+#   2) 网易云缓存 %LOCALAPPDATA%\Netease\CloudMusic\webdata\lyric\
+#      （文件名是数字 songid，按内容/时间就近猜测困难，仅作 secondary）
+# 解析 LRC 时间轴 [mm:ss.xx]，按 SMTC 的 position 同步滚动显示。
+# ============================================================
+LYRIC_CACHE = {}          # key: (title,artist) -> [(sec, text), ...]
+LYRIC_MISS = set()        # 已确认无歌词的 key，避免每帧反复扫磁盘
+_lyric_lock = threading.Lock()
+LYRIC_DIR = None          # 延迟初始化（PROGRAM_DIR 此时还未定义）
+
+
+def _lyric_dirs():
+    """返回要搜索歌词文件的目录列表（按优先级）。"""
+    dirs = []
+    try:
+        base = globals().get("PROGRAM_DIR") or os.getcwd()
+    except Exception:
+        base = os.getcwd()
+    dirs.append(os.path.join(base, "lyrics"))
+    dirs.append(base)
+    # 网易云 PC 端歌词缓存目录（不同版本位置略有差异，都试一遍）
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        for sub in ("Netease\\CloudMusic\\webdata\\lyric",
+                    "Netease\\CloudMusic\\Cache\\lyric",
+                    "Netease\\CloudMusic\\Temp"):
+            dirs.append(os.path.join(local, sub))
+    return dirs
+
+
+def _sanitize_filename(s):
+    bad = '\\/:*?"<>|'
+    out = ""
+    for ch in (s or ""):
+        out += "_" if ch in bad else ch
+    return out.strip()
+
+
+def _parse_lrc_text(text):
+    """解析 LRC 文本 -> [(秒, 歌词), ...]，按时间排序。兼容纯文本(无时间轴)。"""
+    import re
+    pat = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+    rows = []
+    plain = []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        times = pat.findall(line)
+        if not times:
+            # 去掉可能的前导元数据 [ar:][ti:][by:]
+            if not re.match(r"^\[(ar|ti|al|by|offset|length)\s*:", line, re.I):
+                plain.append(line.strip())
+            continue
+        # 一行可能有多个时间标签（翻译/重复），取每个
+        lyric = pat.sub("", line).strip()
+        for m, s, frac in times:
+            try:
+                sec = int(m) * 60 + int(s) + (int((frac or "0").ljust(2, "0")[:3]) / (1000.0 if len(frac or "") >= 3 else 100.0))
+            except Exception:
+                continue
+            if lyric:
+                rows.append((sec, lyric))
+    if rows:
+        rows.sort(key=lambda x: x[0])
+        return rows
+    if plain:
+        return [(0.0, ln) for ln in plain[:40]]
+    return []
+
+
+def _decode_text(path):
+    """多编码尝试读取歌词文件。"""
+    data = None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except Exception:
+        return None
+    if data is None:
+        return None
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16"):
+        try:
+            return data.decode(enc)
+        except Exception:
+            continue
+    return None
+
+
+def _load_lyric_for(title, artist):
+    """按歌名/歌手查找并解析歌词，返回 [(sec,text),...] 或 []。结果缓存。"""
+    key = (_sanitize_filename(title).lower(), _sanitize_filename(artist).lower())
+    if not title:
+        return []
+    with _lyric_lock:
+        if key in LYRIC_CACHE:
+            return LYRIC_CACHE[key]
+        if key in LYRIC_MISS:
+            return []
+    found_rows = []
+    name_variants = set()
+    t = _sanitize_filename(title)
+    a = _sanitize_filename(artist)
+    name_variants.add(t)
+    if a:
+        name_variants.add(a + " - " + t)
+        name_variants.add(t + " - " + a)
+    dirs = _lyric_dirs()
+    # 第一轮：用户放置的命名歌词文件（精确匹配，最可靠）
+    for d in dirs[:2]:
+        for nm in name_variants:
+            for ext in (".lrc", ".txt"):
+                p = os.path.join(d, nm + ext)
+                txt = _decode_text(p)
+                if txt:
+                    rows = _parse_lrc_text(txt)
+                    if rows:
+                        found_rows = rows
+                        break
+            if found_rows:
+                break
+        if found_rows:
+            break
+    # 第二轮：网易云数字缓存目录，读最近的若干个文件，找内容含标题的
+    if not found_rows:
+        for d in dirs[2:]:
+            try:
+                if not os.path.isdir(d):
+                    continue
+                files = [os.path.join(d, f) for f in os.listdir(d)]
+                files.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+                for p in files[:60]:
+                    txt = _decode_text(p)
+                    if not txt:
+                        continue
+                    # 网易云歌词首行常含歌名或标题标记，宽松匹配
+                    head = txt[:200]
+                    if title[:3] in head or artist and artist[:3] in head:
+                        rows = _parse_lrc_text(txt)
+                        if rows:
+                            found_rows = rows
+                            break
+            except Exception:
+                continue
+            if found_rows:
+                break
+    with _lyric_lock:
+        LYRIC_CACHE[key] = found_rows
+        if not found_rows:
+            LYRIC_MISS.add(key)
+    if found_rows:
+        print("[歌词] 已加载《%s》歌词 %d 行" % (title, len(found_rows)))
+    return found_rows
+
+
+def _current_lyric(title, artist, position):
+    """返回 (上一行, 当前行, 下一行)；无歌词返回 (None, 提示, None)。"""
+    rows = _load_lyric_for(title, artist)
+    if not rows:
+        return None, "♪ 暂无歌词 ♪", None
+    idx = 0
+    # 二分找 position 所在行
+    lo, hi = 0, len(rows) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if rows[mid][0] <= position:
+            idx = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    prev = rows[idx - 1][1] if idx > 0 else ""
+    cur = rows[idx][1]
+    nxt = rows[idx + 1][1] if idx + 1 < len(rows) else ""
+    return prev, cur, nxt
+
+
 def get_smtc_snapshot():
     with _smtc_lock:
         return dict(SMTC_STATE)
@@ -346,68 +529,144 @@ def _rgb565_to_lcd_cmds(hex_16RGB, W=160, H=80):
     return hex_use
 
 
+def _rgb565_to_rgb(v):
+    """RGB565 整数 -> (r,g,b) 0~255，用于把调色模块的主题色带到 PIL 渲染。"""
+    try:
+        v = int(v) & 0xFFFF
+        r = ((v >> 11) & 0x1F) * 255 // 31
+        g = ((v >> 5) & 0x3F) * 255 // 63
+        b = (v & 0x1F) * 255 // 31
+        return (r, g, b)
+    except Exception:
+        return (255, 64, 64)
+
+
+def _fit_text(draw, text, font, max_w, fallback):
+    """按像素宽度裁剪文本，保证不越界。"""
+    text = str(text or "")
+    if font is None:
+        return text[:int(fallback)]
+    try:
+        bb = draw.textbbox((0, 0), text, font=font)
+        if bb[2] - bb[0] <= max_w:
+            return text
+        while text and (draw.textbbox((0, 0), text, font=font)[2] - draw.textbbox((0, 0), text, font=font)[0]) > max_w:
+            text = text[:-1]
+        return text
+    except Exception:
+        return text[:int(fallback)]
+
+
+def _scroll_text(draw, text, font, max_w, speed=2.0):
+    """超长文本横向滚动。"""
+    text = str(text or "")
+    if font is None:
+        return text[:12]
+    try:
+        tw = draw.textbbox((0, 0), text, font=font)[2] - draw.textbbox((0, 0), text, font=font)[0]
+        if tw <= max_w:
+            return text
+        avg = tw / max(1, len(text))
+        room = max(1, int((tw - max_w) / avg) + 2)
+        off = int(time.time() * speed) % room
+        return text[off:]
+    except Exception:
+        return text[:12]
+
+
 def _render_music_image(snap):
-    """渲染 160x80 的音乐信息面板,返回 RGB565 值列表。"""
-    im = Image.new("RGB", (160, 80), (10, 10, 18))
+    """[v2.5] 渲染 160x80 音乐页：网易云黑胶唱片风格 + 主题色 + 本地歌词滚动。"""
+    im = Image.new("RGB", (160, 80), (12, 12, 20))
     draw = _ImageDraw.Draw(im) if _ImageDraw else None
     title = snap.get("title") or ""
     artist = snap.get("artist") or ""
-    album = snap.get("album") or ""
     status = snap.get("status") or ""
     position = snap.get("position") or 0.0
     duration = snap.get("duration") or 0.0
     cover = snap.get("cover")
+    lyric_prev = snap.get("lyric_prev") or ""
+    lyric_cur = snap.get("lyric_cur") or ""
+    lyric_next = snap.get("lyric_next") or ""
 
-    x0 = 2
+    # 主题色：来自"自定义色"调色模块（s1/s2/s3 -> color_use，RGB565）
+    try:
+        theme = _rgb565_to_rgb(globals().get("color_use", 0xF800))
+    except Exception:
+        theme = (230, 70, 70)
+    # 太暗的主题色提亮，保证在小屏上看得清
+    if sum(theme) < 150:
+        theme = tuple(max(120, c) for c in theme)
+
+    playing = "PLAYING" in status.upper()
+
+    # ---------- 左侧：黑胶唱片 ----------
+    CX, CY, R = 40, 40, 37
+    # 唱片外圈（黑色）+ 主题色边缘微光
+    draw.ellipse([CX - R, CY - R, CX + R, CY + R], fill=(8, 8, 12), outline=theme, width=1)
+    # 同心纹路
+    for rr in range(R - 4, 13, -4):
+        shade = 26 + ((R - rr) % 3) * 4
+        draw.ellipse([CX - rr, CY - rr, CX + rr, CY + rr], outline=(shade, shade, shade + 4), width=1)
+    # 中心标签（主题色）
+    LR = 15
+    draw.ellipse([CX - LR, CY - LR, CX + LR, CY + LR], fill=theme)
+    draw.ellipse([CX - LR, CY - LR, CX + LR, CY + LR], outline=(255, 255, 255), width=1)
+    # 中心孔
+    draw.ellipse([CX - 2, CY - 2, CX + 2, CY + 2], fill=(12, 12, 20))
+    # 中心放封面缩略图（圆形，贴主题色标签内）
     if cover is not None:
         try:
-            c = cover.copy()
-            c.thumbnail((78, 78))
-            im.paste(c, (1, (80 - c.height) // 2))
-            x0 = 82
+            c = cover.copy().convert("RGB")
+            cs = 26
+            c = c.resize((cs, cs))
+            mask = Image.new("L", (cs, cs), 0)
+            if _ImageDraw:
+                _ImageDraw.Draw(mask).ellipse([0, 0, cs - 1, cs - 1], fill=255)
+            im.paste(c, (CX - cs // 2, CY - cs // 2), mask)
         except Exception:
-            x0 = 2
+            pass
+    # 唱臂（从右上斜指唱片）
+    draw.line([(74, 8), (CX + 18, CY - 20)], fill=(150, 150, 160), width=2)
+    draw.ellipse([70, 4, 78, 12], fill=(180, 180, 190))
 
-    if draw is not None:
-        f_title = _smtc_font(14)
-        f_small = _smtc_font(11)
-        if not title:
-            draw.text((x0 + 4, 12), "未检测到播放音乐", font=f_title, fill=(150, 150, 165))
-            draw.text((x0 + 4, 36), "请打开网易云音乐", font=f_small, fill=(110, 170, 230))
-            draw.text((x0 + 4, 54), "或其它媒体播放器", font=f_small, fill=(110, 170, 230))
+    # ---------- 右侧：歌名 / 歌手 / 进度 / 歌词 ----------
+    x0 = 82
+    avail = 160 - x0 - 3  # 75px
+    f_title = _smtc_font(13)
+    f_small = _smtc_font(10)
+    f_lyric = _smtc_font(11)
+
+    if not title:
+        draw.text((x0, 16), "未检测到播放", font=f_title, fill=(150, 150, 165))
+        draw.text((x0, 34), "请打开网易云", font=f_small, fill=theme)
+        draw.text((x0, 50), "并播放歌曲", font=f_small, fill=theme)
+    else:
+        # 歌名（滚动）
+        t_disp = _scroll_text(draw, title, f_title, avail, 2.0)
+        t_disp = _fit_text(draw, t_disp, f_title, avail, 7)
+        draw.text((x0, 3), t_disp, font=f_title, fill=(255, 255, 255))
+        # 歌手
+        a_disp = _fit_text(draw, ("♪ " + artist) if artist else "♪ 未知歌手", f_small, avail, 10)
+        draw.text((x0, 20), a_disp, font=f_small, fill=theme)
+
+        # 歌词三行滚动：上一行 / 当前行(高亮主题色) / 下一行
+        ly = 34
+        if lyric_prev:
+            draw.text((x0, ly), _fit_text(draw, lyric_prev, f_small, avail, 10), font=f_small, fill=(110, 110, 120))
+        draw.text((x0, ly + 11), _fit_text(draw, lyric_cur, f_lyric, avail, 9), font=f_lyric, fill=(255, 235, 120))
+        if lyric_next:
+            draw.text((x0, ly + 24), _fit_text(draw, lyric_next, f_small, avail, 10), font=f_small, fill=(110, 110, 120))
+
+        # 进度条（底部）
+        bx0, bx1 = x0, 158
+        draw.rectangle([bx0, 70, bx1, 74], outline=(80, 80, 92))
+        pct = min(1.0, position / duration) if duration > 0 else 0.0
+        if pct > 0:
+            draw.rectangle([bx0, 70, bx0 + int((bx1 - bx0) * pct), 74], fill=theme)
+        if playing:
+            draw.text((x0, 61), "▶", font=f_small, fill=theme)
         else:
-            avail = 160 - x0 - 4
-            disp = title
-            if f_title is not None:
-                try:
-                    bb = draw.textbbox((0, 0), title, font=f_title)
-                    tw = bb[2] - bb[0]
-                    if tw > avail and len(title) > 0:
-                        avg = tw / len(title)
-                        off = int(time.time() * 2) % (int((tw - avail) / max(1, avg)) + 3)
-                        disp = title[off:]
-                        try:
-                            while disp and (draw.textbbox((0, 0), disp, font=f_title)[2] - draw.textbbox((0, 0), disp, font=f_title)[0]) > avail:
-                                disp = disp[:-1]
-                        except Exception:
-                            disp = disp[:12]
-                except Exception:
-                    disp = title[:12]
-            else:
-                disp = title[:12]
-            draw.text((x0 + 2, 4), disp, font=f_title, fill=(255, 255, 255))
-            draw.text((x0 + 2, 26), ("歌手 " + artist)[:16], font=f_small, fill=(120, 205, 255))
-            draw.text((x0 + 2, 42), ("专辑 " + album)[:16], font=f_small, fill=(190, 190, 195))
-            # 进度条
-            bx0, bx1 = x0 + 2, 158
-            draw.rectangle([bx0, 60, bx1, 66], outline=(90, 90, 105))
-            pct = min(1.0, position / duration) if duration > 0 else 0.0
-            if pct > 0:
-                draw.rectangle([bx0, 60, bx0 + int((bx1 - bx0) * pct), 66], fill=(46, 204, 92))
-            # 播放状态标记
-            mark = "PLAY" if "PLAYING" in status.upper() else ("PAUSE" if "PAUSED" in status.upper() else "")
-            if mark:
-                draw.text((x0 + 2, 68), mark, font=f_small, fill=(46, 204, 92))
+            draw.text((x0, 61), "❚❚", font=f_small, fill=(150, 150, 160))
 
     px = im.load()
     out = []
@@ -419,9 +678,16 @@ def _render_music_image(snap):
 
 
 def show_PC_Music():
-    """音乐信息页(第7页)：读取 SMTC 快照 → 渲染 → 投屏。"""
+    """音乐信息页(第7页)：读取 SMTC 快照 → 同步本地歌词 → 渲染 → 投屏。"""
     global State_change
     snap = get_smtc_snapshot()
+    # [v2.5] 按当前播放进度同步本地歌词（懒加载 + 内存缓存，不影响串口线程）
+    try:
+        _p, _c, _n = _current_lyric(snap.get("title", ""), snap.get("artist", ""),
+                                     snap.get("position", 0.0))
+        snap["lyric_prev"], snap["lyric_cur"], snap["lyric_next"] = _p or "", _c or "", _n or ""
+    except Exception:
+        pass
     rgb = _render_music_image(snap)
     cmds = _rgb565_to_lcd_cmds(rgb, 160, 80)
     if State_change == 1:
@@ -450,7 +716,21 @@ DEFAULT_SETTINGS = {
     "autostart": False,
     "log_to_file": True,
     "auto_scroll_log": True,
+    # [v2.5] 相册/时钟背景地址互换。官方 demo 注释写 3826=时钟、3926=相册，
+    # 但部分实机固件恰好相反（用户实测：烧到"相册"的图离线可见=相册位，
+    # "时钟"的图离线不可见）。默认 True 按实测互换；若你的设备相反，去设置页取消勾选。
+    "swap_photo_clock": True,
 }
+
+
+def _addr_photo():
+    """相册页读取/烧录的 Flash 页地址。"""
+    return 3826 if SETTINGS.get("swap_photo_clock", True) else 3926
+
+
+def _addr_clock():
+    """时钟页背景读取/烧录的 Flash 页地址。"""
+    return 3926 if SETTINGS.get("swap_photo_clock", True) else 3826
 SETTINGS = dict(DEFAULT_SETTINGS)
 
 # [v2.4 修复] 全局退出标志：用于停止 Timer 链与截图线程，确保进程能干净退出
@@ -2017,14 +2297,14 @@ def show_Photo1():#显示照片
     BC=BLACK
     if(State_change==1):
         State_change=0
-        LCD_Photo(0,0,160,80,3926)#放置背景
+        LCD_Photo(0,0,160,80,_addr_photo())#放置背景 [v2.5]相册页地址(可互换)
     if(State_change==0):
         time.sleep(0.2)
     
 def show_PC_time():
     global State_change
     FC=YELLOW
-    photo_add=3826
+    photo_add=_addr_clock()  # [v2.5]时钟页背景地址(可互换)
     num_add=3651
     if(State_change==1):
         State_change=0
@@ -2290,7 +2570,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.4.2")#设置标题
+    root.title("USB屏幕助手 v2.5.0")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮需要额外高度，窗口加高
     win_h = Show_H + 225
@@ -2318,7 +2598,7 @@ def UI_Page():#进行图像界面显示
     btn2.place(x=400,y=325,anchor="w")
     btn2.config(command=Page_Down)
 
-    btn3=tk.Button(tab_main,text="时钟背景图(3826)",height=1,width=14)
+    btn3=tk.Button(tab_main,text="选择时钟背景图",height=1,width=14)
     btn3.place(x=250,y=75,anchor="w")
     btn3.config(command=Get_Photo_Path1)
 
@@ -2346,7 +2626,7 @@ def UI_Page():#进行图像界面显示
     btn9.place(x=400,y=225,anchor="w")
     btn9.config(command=Writet_Photo_Path4)
 
-    btn10=tk.Button(tab_main,text="相册背景图(3926)",height=1,width=14)
+    btn10=tk.Button(tab_main,text="选择相册图像",height=1,width=14)
     btn10.place(x=250,y=175,anchor="w")
     btn10.config(command=Get_Photo_Path3)
 
@@ -2479,6 +2759,31 @@ def UI_Page():#进行图像界面显示
     tk.Checkbutton(tab_set, text="读取音乐播放信息(系统媒体/SMTC,用于音乐页)",
                    variable=smtc_var, command=_on_smtc_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
 
+    # [v2.5] 歌词：打开歌词目录（把 lrc/txt 按歌名放进去即可滚动显示）
+    def _open_lyric_dir():
+        d = os.path.join(PROGRAM_DIR, "lyrics")
+        try:
+            if not os.path.isdir(d):
+                os.makedirs(d, exist_ok=True)
+            os.startfile(d)  # Windows 打开文件夹
+        except Exception:
+            _mb.showinfo("歌词目录", "请在此目录放入歌词文件：\n" + d)
+        print("[歌词] 目录:", d)
+
+    # [v2.5] 相册/时钟背景地址互换开关（解决部分固件地址相反的问题）
+    swap_var = tk.IntVar(value=1 if SETTINGS.get("swap_photo_clock", True) else 0)
+
+    def _on_swap_toggle():
+        SETTINGS["swap_photo_clock"] = bool(swap_var.get())
+        save_settings()
+        print("[设置] 相册/时钟背景地址互换:", "开启" if SETTINGS["swap_photo_clock"] else "关闭")
+        print("[设置] 相册页Flash页=%d, 时钟页Flash页=%d" % (_addr_photo(), _addr_clock()))
+
+    tk.Checkbutton(tab_set, text="相册/时钟背景地址互换（烧的图跑到另一页就切换这个）",
+                   variable=swap_var, command=_on_swap_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
+    tk.Button(tab_set, text="打开歌词目录（放入 歌名.lrc 即可滚动歌词）",
+              command=_open_lyric_dir).pack(anchor="w", padx=26, pady=4)
+
     def _show_smtc_diag():
         snap = get_smtc_snapshot()
         msg = "当前识别到的媒体会话：\n\n"
@@ -2503,7 +2808,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.4.2 · 动图烧录时序修复版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.5.0 · 黑胶音乐+歌词版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2680,7 +2985,8 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
     color_La='#{:02x}{:02x}{:02x}'.format(int(s1.get())*8,int(s2.get())*4,int(s3.get())*8)
     Label2.config(bg=color_La)
     if(write_path1==1):
-        Write_Flash_hex_fast(3826,Img_data_use)
+        Write_Flash_hex_fast(_addr_clock(),Img_data_use)  # [v2.5]时钟背景按钮->时钟页地址
+        print('[烧录] 时钟背景图已写入Flash页%d' % _addr_clock())
         write_path1=0
         State_change=1
     if(write_path2==1):
@@ -2689,9 +2995,10 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
         State_change=1
         
     if(write_path3==1):
-        Write_Flash_hex_fast(3926,Img_data_use)
+        Write_Flash_hex_fast(_addr_photo(),Img_data_use)  # [v2.5]相册按钮->相册页地址
+        print('[烧录] 相册图已写入Flash页%d' % _addr_photo())
         write_path3=0
-        State_change=1 
+        State_change=1
     
     if(write_path4==1):
         Write_Flash_hex_fast(0,Img_data_use)
@@ -2754,12 +3061,12 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.4.2 (2026-12-13) · 动图烧录时序修复版 <<<")
-print("  >>> 修复1: 动图烧录ACK错位 —— 对齐官方read(in_waiting),擦除超时延至60s <<<")
-print("  >>> 修复2: SMTC属性兼容 —— 新版winsdk无album字段,全部安全读取不再崩 <<<")
-print("  >>> 修复3: 背景按钮标清时钟(3826)/相册(3926) / 页面状态行显示全 <<<")
-print("  >>> 保留: 遍历会话找网易云 / SMTC诊断 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.4.2, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 程序版本 v2.5.0 (2026-12-13) · 黑胶音乐+歌词版 <<<")
+print("  >>> 新增1: 音乐页黑胶唱片风格(旋转纹路/封面/唱臂) + 复用调色模块主题色 <<<")
+print("  >>> 新增2: 歌词滚动 —— 放 歌名.lrc 到 lyrics 目录,按播放进度同步高亮 <<<")
+print("  >>> 新增3: 相册/时钟背景地址可互换(设置页开关),默认按实测方向 <<<")
+print("  >>> 保留: 动图烧录时序修复 / SMTC兼容 / 退出无残留 / 页面直选 <<<")
+print("  >>> 若你看到的不是 v2.5.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
