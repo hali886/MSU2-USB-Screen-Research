@@ -72,6 +72,7 @@ SMTC_STATE = {
 SMTC_DIAG = [""]  # 最近一次诊断文本（设置页/日志可查）
 _smtc_lock = threading.Lock()
 SMTC_ENABLED = [True]  # 可在设置页关闭
+_last_smtc_title = [""]  # [v2.6.1] 上次SMTC标题，用于封面诊断只在换歌时打印
 
 # ============================================================
 # [v2.6 新增] 音乐播放器状态：三子页 / 自动轮播 / 唱片旋转 / 切页动画 / 歌词校准
@@ -95,7 +96,7 @@ PLAYER_STATE = {
 _player_lock = threading.Lock()
 LYRIC_OFFSET = [0.0]               # 当前生效的歌词时间偏移（秒，+ 表示歌词延后）
 LYRIC_OFFSETS = {}                 # (title|artist) -> 秒，按歌曲记忆
-API_FETCHED = set()                # 已尝试 API 下载的 key，避免每帧重复请求
+API_FETCHED = {}                   # key -> True(已成功) 或 时间戳(失败冷却中)，避免每帧重复请求
 _api_lock = threading.Lock()
 COVER_MEM = {}                     # key -> PIL.Image，封面内存缓存
 
@@ -155,13 +156,15 @@ def _sattr(obj, name, default=""):
 
 
 def _smtc_stream_to_image(thumbref):
-    """把 SMTC 的封面流引用转成 PIL Image。失败返回 None。"""
+    """把 SMTC 的封面流引用转成 PIL Image。失败返回 None（带诊断日志）。"""
     try:
         stream = _await_winrt(thumbref.open_read_async())
         if stream is None:
+            print("[SMTC封面] open_read_async 返回空")
             return None
         sz = int(stream.size)
         if sz <= 0 or sz > 8 * 1024 * 1024:
+            print("[SMTC封面] 流大小异常: %d" % sz)
             return None
         from winsdk.windows.storage.streams import DataReader
         reader = DataReader(stream)
@@ -170,8 +173,10 @@ def _smtc_stream_to_image(thumbref):
             pass
         data = bytes(reader.read_bytes(sz))
         im = Image.open(_io.BytesIO(data)).convert("RGB")
+        print("[SMTC封面] 读取成功 %dx%d" % im.size)
         return im
-    except Exception:
+    except Exception as _e:
+        print("[SMTC封面] 读取失败: %s" % _e)
         return None
 
 
@@ -295,8 +300,11 @@ def _smtc_poll_loop():
                 thumb = _sattr(props, "thumbnail", None)
                 if thumb is not None:
                     cover = _smtc_stream_to_image(thumb)
-            except Exception:
-                pass
+                elif title != _last_smtc_title[0]:
+                    print("[SMTC封面] 该会话未提供 thumbnail（网易云新版常见，将走API缓存兜底）")
+            except Exception as _e:
+                print("[SMTC封面] 取 thumbnail 异常: %s" % _e)
+            _last_smtc_title[0] = title
             chosen = str(_sattr(sess, "source_app_user_model_id", ""))
             with _smtc_lock:
                 SMTC_STATE.update(title=title, artist=artist, album=album,
@@ -586,7 +594,9 @@ def _net_search_id(title, artist):
     """用 歌名+歌手 搜索网易云，返回最匹配的 song id（int）或 None。"""
     import urllib.request as _ur, urllib.parse as _up
     kw = ("%s %s" % (title, artist)).strip()
-    url = "https://music.163.com/api/search/get?" + _up.urlencode(
+    # [v2.6.1 修复] 必须用 /web 路径：/api/search/get 已被网易云风控拦截(返回 -462 验证码)，
+    # 而 /api/search/get/web 仍正常返回歌曲列表（桌宠 music_watcher.py 也用这个）。
+    url = "https://music.163.com/api/search/get/web?" + _up.urlencode(
         {"s": kw, "type": 1, "offset": 0, "limit": 5})
     req = _ur.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -611,8 +621,8 @@ def _net_search_id(title, artist):
 
 def _net_fetch_lyric(song_id):
     """按 song id 拉取 LRC 文本，失败返回 None。"""
-    import urllib.request as _ur
-    url = "https://music.163.com/api/song/lyric?" + _ur.urlencode(
+    import urllib.request as _ur, urllib.parse as _up
+    url = "https://music.163.com/api/song/lyric?" + _up.urlencode(
         {"id": song_id, "lv": -1, "kv": -1, "tv": -1})
     req = _ur.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -629,8 +639,8 @@ def _net_fetch_lyric(song_id):
 
 def _net_fetch_cover(song_id):
     """按 song id 拉取专辑封面 PIL.Image，失败返回 None。"""
-    import urllib.request as _ur
-    url = "https://music.163.com/api/song/detail?" + _ur.urlencode({"ids": "[%d]" % song_id})
+    import urllib.request as _ur, urllib.parse as _up
+    url = "https://music.163.com/api/song/detail?" + _up.urlencode({"ids": "[%d]" % song_id})
     req = _ur.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         "Referer": "https://music.163.com/",
@@ -656,14 +666,18 @@ def _net_fetch_cover(song_id):
 
 
 def _api_fetch_async(title, artist):
-    """后台线程：搜索一次ID，同时补歌词与封面缓存。带去重，不阻塞投屏。"""
+    """后台线程：搜索一次ID，同时补歌词与封面缓存。
+    [v2.6.1] 去重改为带失败重试：成功才永久标记；失败30秒后可重试，避免一次性失败永不恢复。"""
     if not title:
         return
     key = (_sanitize_filename(title).lower(), _sanitize_filename(artist).lower())
     with _api_lock:
-        if key in API_FETCHED:
-            return
-        API_FETCHED.add(key)
+        stamp = API_FETCHED.get(key)
+        if stamp is True:
+            return  # 已成功缓存
+        if isinstance(stamp, (int, float)) and time.time() - stamp < 30:
+            return  # 失败后 30 秒冷却
+        API_FETCHED[key] = time.time()  # 标记为进行中/最近尝试
     ld, cd = _cache_dirs()
     nm = _sanitize_filename((artist + " - " + title) if artist else title)
 
@@ -671,6 +685,8 @@ def _api_fetch_async(title, artist):
         try:
             sid = _net_search_id(title, artist)
             if sid is None:
+                # 搜索失败：保留为时间戳（30秒后重试），不设 True
+                print("[API] 《%s》搜索失败,30秒后重试" % title)
                 return
             # 歌词：写 lyrics_cache，清掉 MISS 让下次能加载
             lrc = _net_fetch_lyric(sid)
@@ -698,8 +714,14 @@ def _api_fetch_async(title, artist):
                 with _player_lock:
                     COVER_MEM[key] = cov
                 print("[封面API] 已缓存《%s》封面" % title)
+            # 拿到 ID 即视为成功（歌词/封面个别失败不影响整体），永久标记避免重复搜索
+            if sid is not None:
+                with _api_lock:
+                    API_FETCHED[key] = True
         except Exception as _e:
             print("[API] 后台下载异常: %s" % _e)
+            with _api_lock:
+                API_FETCHED[key] = time.time()  # 异常也算失败,冷却后重试
 
     try:
         threading.Thread(target=_work, daemon=True, name="LyricCoverAPI").start()
@@ -3092,7 +3114,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.0")#设置标题
+    root.title("USB屏幕助手 v2.6.1")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
     win_h = Show_H + 300
@@ -3371,7 +3393,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.0 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.1 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -3624,13 +3646,14 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.0 (2026-12-14) · 三页音乐播放器版 <<<")
+print("  >>> 程序版本 v2.6.1 (2026-12-14) · 音乐封面/歌词修复版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
+print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
