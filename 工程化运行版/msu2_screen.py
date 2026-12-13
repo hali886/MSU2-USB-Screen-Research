@@ -39,6 +39,263 @@ try:
 except Exception:
     _winreg = None
 
+# ============================================================
+# [v2.1 新增] SMTC 音乐信息读取（Windows 系统媒体传输控制）
+# 读取网易云音乐 / QQ音乐 / 浏览器等播放器的当前曲目：
+# 歌名 / 歌手 / 专辑 / 专辑封面 / 播放进度 / 播放状态。
+# 注意：SMTC 协议本身不含歌词，本版只做歌曲信息 + 封面。
+# 读取逻辑放在独立守护线程，任何异常都被隔离，绝不影响主程序与串口。
+# ============================================================
+import io as _io
+try:
+    from PIL import ImageFont as _ImageFont
+except Exception:
+    _ImageFont = None
+try:
+    from winsdk.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as _SMTCMgr
+    _SMTC_AVAILABLE = True
+except Exception as _e:
+    _SMTCMgr = None
+    _SMTC_AVAILABLE = False
+
+# 最新的媒体快照（由读取线程更新，其它线程只读）
+SMTC_STATE = {
+    "title": "", "artist": "", "album": "", "status": "",
+    "position": 0.0, "duration": 0.0, "cover": None, "updated": 0.0,
+}
+_smtc_lock = threading.Lock()
+SMTC_ENABLED = [True]  # 可在设置页关闭
+
+
+def _smtc_stream_to_image(thumbref):
+    """把 SMTC 的封面流引用转成 PIL Image。失败返回 None。"""
+    try:
+        stream = thumbref.open_read_async().get()
+        sz = int(stream.size)
+        if sz <= 0 or sz > 8 * 1024 * 1024:
+            return None
+        from winsdk.windows.storage.streams import DataReader
+        reader = DataReader(stream)
+        reader.load_async(sz).get()
+        data = bytes(reader.read_bytes(sz))
+        im = Image.open(_io.BytesIO(data)).convert("RGB")
+        return im
+    except Exception:
+        return None
+
+
+def _smtc_poll_loop():
+    """守护线程：每 1.5 秒轮询一次系统当前媒体会话。"""
+    mgr = None
+    while True:
+        try:
+            if not SMTC_ENABLED[0]:
+                time.sleep(1.5)
+                continue
+            if mgr is None:
+                mgr = _SMTCMgr.request_async().get()
+            sess = mgr.get_current_session() if mgr else None
+            if sess is None:
+                with _smtc_lock:
+                    SMTC_STATE["title"] = ""
+                    SMTC_STATE["cover"] = None
+                    SMTC_STATE["updated"] = time.time()
+                time.sleep(1.5)
+                continue
+            props = sess.try_get_media_properties_async().get()
+            title = props.title or ""
+            artist = props.artist or ""
+            album = props.album or ""
+            status = ""
+            position = duration = 0.0
+            try:
+                pi = sess.get_playback_info()
+                status = str(pi.playback_status)
+            except Exception:
+                pass
+            try:
+                tl = sess.get_timeline_properties()
+                position = tl.position.total_seconds()
+                duration = tl.end_time.total_seconds()
+            except Exception:
+                pass
+            cover = None
+            try:
+                if props.thumbnail is not None:
+                    cover = _smtc_stream_to_image(props.thumbnail)
+            except Exception:
+                pass
+            with _smtc_lock:
+                SMTC_STATE.update(title=title, artist=artist, album=album,
+                                  status=status, position=position,
+                                  duration=duration, cover=cover,
+                                  updated=time.time())
+        except Exception:
+            with _smtc_lock:
+                SMTC_STATE["updated"] = time.time()
+        time.sleep(1.5)
+
+
+def start_smtc_reader():
+    if not _SMTC_AVAILABLE:
+        print("[SMTC] 未安装 winsdk 库,音乐信息功能不可用(不影响其它功能)")
+        return None
+    try:
+        t = threading.Thread(target=_smtc_poll_loop, daemon=True, name="SMTCReader")
+        t.start()
+        print("[SMTC] 音乐信息读取线程已启动(系统媒体会话)")
+        return t
+    except Exception as _e:
+        print("[SMTC] 启动失败:", _e)
+        return None
+
+
+def get_smtc_snapshot():
+    with _smtc_lock:
+        return dict(SMTC_STATE)
+
+
+def _smtc_font(size):
+    """优先用 Windows 自带微软雅黑,避免打包大字体文件。"""
+    if _ImageFont is not None:
+        for p in ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc",
+                  "C:/Windows/Fonts/simhei.ttf"):
+            try:
+                return _ImageFont.truetype(p, size)
+            except Exception:
+                continue
+        try:
+            return _ImageFont.load_default()
+        except Exception:
+            pass
+    return None
+
+
+def _rgb565_to_lcd_cmds(hex_16RGB, W=160, H=80):
+    """把 W*H 个 RGB565 值转成设备投屏指令(不依赖全局截图尺寸变量)。"""
+    hex_use = bytearray()
+    remain = list(hex_16RGB)
+    for _j in range(0, W * H // 128):
+        data_w = remain[:128]
+        remain = remain[128:]
+        cmp_use = []
+        for i in range(0, 64):
+            cmp_use.append(data_w[i * 2 + 0] * 65536 + data_w[i * 2 + 1])
+        result = max(set(cmp_use), key=cmp_use.count)
+        hex_use.append(2)
+        hex_use.append(4)
+        color_ram = result
+        hex_use.append(color_ram >> 24)
+        color_ram = color_ram % 16777216
+        hex_use.append(color_ram >> 16)
+        color_ram = color_ram % 65536
+        hex_use.append(color_ram >> 8)
+        hex_use.append(color_ram % 256)
+        for i in range(0, 64):
+            v = data_w[i * 2 + 0] * 65536 + data_w[i * 2 + 1]
+            if v != result:
+                hex_use.append(4)
+                hex_use.append(i)
+                hex_use.append(data_w[i * 2 + 0] >> 8)
+                hex_use.append(data_w[i * 2 + 0] % 256)
+                hex_use.append(data_w[i * 2 + 1] >> 8)
+                hex_use.append(data_w[i * 2 + 1] % 256)
+        hex_use.append(2)
+        hex_use.append(3)
+        hex_use.append(8)
+        hex_use.append(1)
+        hex_use.append(0)
+        hex_use.append(0)
+    return hex_use
+
+
+def _render_music_image(snap):
+    """渲染 160x80 的音乐信息面板,返回 RGB565 值列表。"""
+    im = Image.new("RGB", (160, 80), (10, 10, 18))
+    draw = _ImageDraw.Draw(im) if _ImageDraw else None
+    title = snap.get("title") or ""
+    artist = snap.get("artist") or ""
+    album = snap.get("album") or ""
+    status = snap.get("status") or ""
+    position = snap.get("position") or 0.0
+    duration = snap.get("duration") or 0.0
+    cover = snap.get("cover")
+
+    x0 = 2
+    if cover is not None:
+        try:
+            c = cover.copy()
+            c.thumbnail((78, 78))
+            im.paste(c, (1, (80 - c.height) // 2))
+            x0 = 82
+        except Exception:
+            x0 = 2
+
+    if draw is not None:
+        f_title = _smtc_font(14)
+        f_small = _smtc_font(11)
+        if not title:
+            draw.text((x0 + 4, 12), "未检测到播放音乐", font=f_title, fill=(150, 150, 165))
+            draw.text((x0 + 4, 36), "请打开网易云音乐", font=f_small, fill=(110, 170, 230))
+            draw.text((x0 + 4, 54), "或其它媒体播放器", font=f_small, fill=(110, 170, 230))
+        else:
+            avail = 160 - x0 - 4
+            disp = title
+            if f_title is not None:
+                try:
+                    bb = draw.textbbox((0, 0), title, font=f_title)
+                    tw = bb[2] - bb[0]
+                    if tw > avail and len(title) > 0:
+                        avg = tw / len(title)
+                        off = int(time.time() * 2) % (int((tw - avail) / max(1, avg)) + 3)
+                        disp = title[off:]
+                        try:
+                            while disp and (draw.textbbox((0, 0), disp, font=f_title)[2] - draw.textbbox((0, 0), disp, font=f_title)[0]) > avail:
+                                disp = disp[:-1]
+                        except Exception:
+                            disp = disp[:12]
+                except Exception:
+                    disp = title[:12]
+            else:
+                disp = title[:12]
+            draw.text((x0 + 2, 4), disp, font=f_title, fill=(255, 255, 255))
+            draw.text((x0 + 2, 26), ("歌手 " + artist)[:16], font=f_small, fill=(120, 205, 255))
+            draw.text((x0 + 2, 42), ("专辑 " + album)[:16], font=f_small, fill=(190, 190, 195))
+            # 进度条
+            bx0, bx1 = x0 + 2, 158
+            draw.rectangle([bx0, 60, bx1, 66], outline=(90, 90, 105))
+            pct = min(1.0, position / duration) if duration > 0 else 0.0
+            if pct > 0:
+                draw.rectangle([bx0, 60, bx0 + int((bx1 - bx0) * pct), 66], fill=(46, 204, 92))
+            # 播放状态标记
+            mark = "PLAY" if "PLAYING" in status.upper() else ("PAUSE" if "PAUSED" in status.upper() else "")
+            if mark:
+                draw.text((x0 + 2, 68), mark, font=f_small, fill=(46, 204, 92))
+
+    px = im.load()
+    out = []
+    for y in range(0, 80):
+        for x in range(0, 160):
+            r, g, b = px[x, y]
+            out.append(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3))
+    return out
+
+
+def show_PC_Music():
+    """音乐信息页(第7页)：读取 SMTC 快照 → 渲染 → 投屏。"""
+    global State_change
+    snap = get_smtc_snapshot()
+    rgb = _render_music_image(snap)
+    cmds = _rgb565_to_lcd_cmds(rgb, 160, 80)
+    if State_change == 1:
+        State_change = 0
+        try:
+            LCD_ADD(0, 0, 160, 80)
+        except Exception:
+            pass
+    SER_Write(cmds)
+    time.sleep(0.08)
+
 
 def _program_dir():
     try:
@@ -621,7 +878,29 @@ def SER_Read():
         Device_State=0
         ser.close()#将串口关闭，防止下次无法打开
         return 0
-    
+
+
+# [v2.1 修复] 带 sleep 轮询与总超时保护的 ACK 等待，替代裸 while(1) 空转。
+# 官方原版用 while(1): ser.read(ser.in_waiting)，当设备尚未响应时 in_waiting=0，
+# read(0) 立即返回空串，循环体不做任何等待 → CPU 100% 空转（烧录 900KB 时尤其明显），
+# 且一旦设备始终不回就永久假死。这里改为短 sleep 轮询 + 超时返回，既不空转也不会卡死。
+def _SER_Wait_ACK(timeout=5.0):
+    global Device_State
+    t0 = time.time()
+    while True:
+        try:
+            recv = ser.read(max(1, ser.in_waiting))
+        except Exception:
+            Device_State = 0
+            try: ser.close()
+            except Exception: pass
+            return False
+        if recv:
+            return True
+        if time.time() - t0 > timeout:
+            print('[警告] 等待设备响应超时(%.1fs),请检查连接或设备是否繁忙' % timeout)
+            return False
+        time.sleep(0.002)
 
 
 
@@ -863,13 +1142,8 @@ def Write_Flash_Page_fast(Page_add,data_w,Page_num):#未经过擦除，直接往
     hex_use=hex_use+int((Page_add%65536)%256).to_bytes(1,byteorder="little")#Data2
     hex_use=hex_use+int(Page_num).to_bytes(1,byteorder="little")#Data3
     SER_Write(hex_use)#发出指令
-    #等待收回信息
-    while(1):
-        recv = SER_Read()#.decode("UTF-8")#获取串口数据
-        if(recv==0):
-            return 0
-        elif(len(recv)!=0):
-            break
+    #等待收回信息 [v2.1 修复]带超时保护的等待,避免空转假死
+    _SER_Wait_ACK(5.0)
 
 def Erase_Flash_page(add,size):#清空指定区域的内存
     hex_use=bytearray()#空数组
@@ -880,13 +1154,8 @@ def Erase_Flash_page(add,size):#清空指定区域的内存
     hex_use.append((size%65536)//256)#Data1
     hex_use.append((size%65536)%256)#Data2
     SER_Write(hex_use)#发出指令
-    #等待收回信息
-    while(1):
-        recv = SER_Read()#.decode("UTF-8")#获取串口数据
-        if(recv==0):
-            return 0
-        elif(len(recv)!=0):
-            break
+    #等待收回信息 [v2.1 修复]带超时保护的等待,避免空转假死
+    _SER_Wait_ACK(8.0)  # 擦除耗时较长,给更长超时
 
 def Read_Flash_byte(add):#读取指定地址的数值
     hex_use=bytearray()#空数组
@@ -919,16 +1188,25 @@ def Write_Flash_Photo_fast(Page_add,Photo_name):#往Flash里面写入Bin格式�
     Fsize=os.path.getsize(filepath)
     print('找到“'+filepath+'”文件,大小：'+str(Fsize)+' B');
     Text1.insert(END,'大小'+str(Fsize)+'B,烧录中...\n')#在文本框开始位置插入“内容一”
+    # [v2.1 新增] 烧录进度提示：19200 波特率下每写入一页需等待设备应答,
+    # 900KB 约需十几分钟,属正常现象。定期打印进度,避免误以为卡死。
+    _total_pages=Fsize//256+(1 if Fsize%256 else 0)
+    _est=int(_total_pages*0.18)  # 粗略预估秒数(约180ms/页)
+    print('[烧录] 共 %d 页,预计约 %d 秒~%d 分钟(19200波特率较慢,请耐心等待)' % (
+        _total_pages, _est, max(1,_est//60)))
     u_time=time.time()
     #进行擦除
     if(Fsize%256 !=0):
         Erase_Flash_page(Page_add,Fsize//256+1)#清空指定区域的内存
     else:
         Erase_Flash_page(Page_add,Fsize//256)#清空指定区域的内存
-    
+    print('[烧录] 擦除完成,开始写入数据...')
+
     for i in range(0,Fsize//256):#每次写入一个Page
         Fdata=binfile.read(256)
         Write_Flash_Page_fast(Page_add+i,Fdata,1)#(page,数据，大小)
+        if (i+1)%64==0 or (i+1)==Fsize//256:  # 每64页(约16KB)报一次进度
+            print('[烧录] 进度 %d/%d 页 (%d%%)' % (i+1,_total_pages,(i+1)*100//_total_pages))
     if(Fsize%256 !=0):#还存在没写完的数据
         Fdata=binfile.read(Fsize%256)#将剩下的数据读完
         for i in range(Fsize%256,256):
@@ -943,16 +1221,24 @@ def Write_Flash_Photo_fast(Page_add,Photo_name):#往Flash里面写入Bin格式�
 def Write_Flash_hex_fast(Page_add,img_use):#往Flash里面写入hex数据
     Fsize=len(img_use)
     Text1.insert(END,'大小'+str(Fsize)+'B,烧录中...\n')#在文本框开始位置插入“内容一”
+    # [v2.1 新增] 烧录进度提示(19200波特率较慢,900KB约十几分钟属正常)
+    _total_pages=Fsize//256+(1 if Fsize%256 else 0)
+    _est=int(_total_pages*0.18)
+    print('[烧录] 共 %d 页,预计约 %d 秒~%d 分钟(19200波特率较慢,请耐心等待)' % (
+        _total_pages, _est, max(1,_est//60)))
     u_time=time.time()
     #进行擦除
     if(Fsize%256 !=0):
         Erase_Flash_page(Page_add,Fsize//256+1)#清空指定区域的内存
     else:
         Erase_Flash_page(Page_add,Fsize//256)#清空指定区域的内存
+    print('[烧录] 擦除完成,开始写入数据...')
     for i in range(0,Fsize//256):#每次写入一个Page
         Fdata=img_use[:256]#取前256字节
         img_use=img_use[256:]#取剩余字节
         Write_Flash_Page_fast(Page_add+i,Fdata,1)#(page,数据，大小)
+        if (i+1)%64==0 or (i+1)==Fsize//256:  # 每64页报一次进度
+            print('[烧录] 进度 %d/%d 页 (%d%%)' % (i+1,_total_pages,(i+1)*100//_total_pages))
     if(Fsize%256 !=0):#还存在没写完的数据
         Fdata=img_use#将剩下的数据读完
         for i in range(Fsize%256,256):
@@ -1793,7 +2079,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.0.1")#设置标题
+    root.title("USB屏幕助手 v2.1.0")#设置标题
     size_show=pyautogui.size()
     # 标签页需要额外高度，窗口略微加高
     win_h = Show_H + 150
@@ -1958,12 +2244,20 @@ def UI_Page():#进行图像界面显示
     tk.Checkbutton(tab_set, text="日志写入文件（msu2.log，超过2MB自动轮转）",
                    variable=logfile_var, command=_on_logfile_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
 
+    def _on_smtc_toggle():
+        SMTC_ENABLED[0] = bool(smtc_var.get())
+        print("[设置] 音乐信息读取:", "开启" if SMTC_ENABLED[0] else "关闭")
+
+    smtc_var = tk.IntVar(value=1 if SMTC_ENABLED[0] else 0)
+    tk.Checkbutton(tab_set, text="读取音乐播放信息(系统媒体/SMTC,用于音乐页)",
+                   variable=smtc_var, command=_on_smtc_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
+
     tk.Button(tab_set, text="打开日志文件", command=lambda: _tray_open_log()).pack(anchor="w", padx=26, pady=6)
     tk.Label(tab_set, text="配置文件：" + CONFIG_PATH, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.0.1 · 动图修复版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.1.0 · 音乐页版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2169,7 +2463,7 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
         if(key_eff==1):
             key_eff=0
             machine_model=machine_model+1
-            if(machine_model>5):
+            if(machine_model>6):
                 machine_model=0
             State_change=1
     elif(machine_model==0):
@@ -2189,14 +2483,16 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
         show_PC_time()
     elif(machine_model==5):
         show_PC_Screen()
+    elif(machine_model==6):
+        show_PC_Music()  # [v2.1 新增] SMTC 音乐信息页
         
 
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.0.1 (2026-12-12) · 动图烧写修复 <<<")
-print("  >>> 已修复: 串口占用 / str+bytes / key_eff崩溃 / CPU占用 <<<")
-print("  >>> 若你看到的不是 v2.0.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 程序版本 v2.1.0 (2026-12-13) · 音乐页/烧录进度 <<<")
+print("  >>> 新增: SMTC音乐页(第7页) / 烧录进度提示 / 超时保护 <<<")
+print("  >>> 若你看到的不是 v2.1.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
@@ -2264,6 +2560,7 @@ def main():
         print("[错误] 已有另一个 MSU2 助手在运行（防止多开抢占串口），本实例退出。")
         return
     timer1.start()
+    start_smtc_reader()  # [v2.1 新增] 启动音乐信息读取线程(失败不影响主程序)
     try:
         Thread2.start()
     except Exception as exc:

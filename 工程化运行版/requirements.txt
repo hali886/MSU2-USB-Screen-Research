@@ -18,6 +18,10 @@ Pillow>=10.0.0
 pystray>=0.19.0
 six>=1.16.0
 
+# v2.1 新增：SMTC 系统媒体信息读取（音乐页，仅 Windows）
+# 用于读取网易云音乐/QQ音乐等播放器的歌名/歌手/封面/进度
+winsdk>=1.0.0b10
+
 # 说明：
 # - tkinter 为标准库，Windows 自带；Linux 需另装系统包 python3-tk。
 # - 本程序为 Windows 桌面上位机，依赖图形界面与物理串口，建议在 Windows 10/11 上运行。
