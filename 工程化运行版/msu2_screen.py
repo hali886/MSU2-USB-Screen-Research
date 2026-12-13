@@ -509,22 +509,31 @@ def Writet_Photo_Path4():#写入文件
             return
         Path_use=photo_path4
         _ext=''
-        if len(Path_use)>=4 and Path_use[-4]=='.':
-            _ext=Path_use[-4:]
-            Path_use=Path_use[:-4]
-        elif len(Path_use)>=5 and Path_use[-5]=='.':
+        if len(Path_use)>=5 and Path_use[-5]=='.':
             _ext=Path_use[-5:]
             Path_use=Path_use[:-5]
+        elif len(Path_use)>=4 and Path_use[-4]=='.':
+            _ext=Path_use[-4:]
+            Path_use=Path_use[:-4]
         else:
             Text1.insert(END,'动图名称不符合要求！\n')
             return
+        # [v2.0.1 修复] 去掉扩展名后还要剥掉末尾的帧号数字。
+        # 官方约定：选择序列第 0 帧(如 A0.jpg)，程序去掉"0"得到前缀"A"，
+        # 再拼 A0.jpg~A35.jpg。之前版本只去扩展名保留了"0"，导致拼成 A00.jpg 全部找不到。
+        _base=Path_use.rstrip('0123456789')
+        if _base!=Path_use:
+            Path_use=_base  # 末尾数字是帧号，剥掉
+        # 若用户选的是不带帧号的名字(如 A.jpg 或 A0 之前无数字)，Path_use 保持不变
         Img_data_use=bytearray()
+        _found=0
         u_time=time.time()
         for i in range(0,36):#依次转换36张图片
             _fp=Path_use+str(i)+_ext
             if not os.path.exists(_fp):  # [修复]缺图跳过并提示
                 Text1.insert(END,'警告:缺少 '+str(i)+' 号帧,已跳过\n')
                 continue
+            _found+=1
             try:
                 im1=Image.open(_fp)
             except Exception as _e:
@@ -548,7 +557,11 @@ def Writet_Photo_Path4():#写入文件
                     Img_data_use.append((((g%32)>>2)<<5)|(b>>3))
         u_time=time.time()-u_time
         u_time=int(u_time*1000)
-        Text1.insert(END,'转换完成,耗时'+str(u_time)+'ms\n')#在文本框开始位置插入“内容一”
+        if _found==0:
+            Text1.insert(END,'错误:未找到任何帧('+Path_use+'0'+_ext+' ~ '+Path_use+'35'+_ext+')\n')
+            Text1.insert(END,'请选择序列的第0帧,例如 A0.jpg,且36张图片(A0~A35)必须在同一文件夹\n')
+            return
+        Text1.insert(END,'转换完成,耗时'+str(u_time)+'ms,共'+str(_found)+'帧\n')#在文本框开始位置插入“内容一”
         write_path4=1
         
         
@@ -1780,7 +1793,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.0")#设置标题
+    root.title("USB屏幕助手 v2.0.1")#设置标题
     size_show=pyautogui.size()
     # 标签页需要额外高度，窗口略微加高
     win_h = Show_H + 150
@@ -1950,7 +1963,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.0 · 日志/托盘增强版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.0.1 · 动图修复版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2181,9 +2194,9 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.0 (2026-12-12) · 日志/托盘增强版 <<<")
+print("  >>> 程序版本 v2.0.1 (2026-12-12) · 动图烧写修复 <<<")
 print("  >>> 已修复: 串口占用 / str+bytes / key_eff崩溃 / CPU占用 <<<")
-print("  >>> 若你看到的不是 v2.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.0.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
