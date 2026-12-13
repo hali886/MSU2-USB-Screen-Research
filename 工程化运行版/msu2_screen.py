@@ -621,6 +621,11 @@ size_USE_Y1=0
 Show_W = 500#显示宽度
 Show_H = 350#画布高度
 
+# [v2.2 新增] 七个页面的名称与快捷键变量（0~6）
+PAGE_NAMES = ["动图", "PC状态", "自定义色", "相册", "时钟", "投屏", "音乐"]
+PAGE_BTNS = []            # 按钮引用，用于高亮当前页
+PAGE_STATUS_VAR = None    # Tk StringVar，显示"当前页"
+
 #按键功能定义
 def Get_Photo_Path1():#获取文件路径
     global photo_path1,Label3
@@ -819,18 +824,49 @@ def Writet_Photo_Path4():#写入文件
             Text1.insert(END,'请选择序列的第0帧,例如 A0.jpg,且36张图片(A0~A35)必须在同一文件夹\n')
             return
         Text1.insert(END,'转换完成,耗时'+str(u_time)+'ms,共'+str(_found)+'帧\n')#在文本框开始位置插入“内容一”
+        if _found<36:
+            Text1.insert(END,'注意:不足36帧,播放时缺帧处会停顿;请补齐A0~A35\n')
+        Text1.insert(END,'烧录完成后如仍是旧动图,请拔插USB重新上电一次\n')
         write_path4=1
         
         
         
         
+def _sync_page_ui():# [v2.2 新增] 高亮当前页按钮 + 更新状态文字（线程安全容错）
+    try:
+        idx = machine_model
+        for i,b in enumerate(PAGE_BTNS):
+            try:
+                b.config(relief=("sunken" if i==idx else "raised"),
+                         bg=("#c0392b" if i==idx else "SystemButtonFace"))
+            except Exception:
+                pass
+        if PAGE_STATUS_VAR is not None:
+            PAGE_STATUS_VAR.set("当前页: "+str(idx+1)+"/7  "+PAGE_NAMES[idx])
+    except Exception:
+        pass
+
+
+def set_page(idx):# [v2.2 新增] 直接跳到指定页面(0~6)
+    global machine_model,State_change
+    if not isinstance(idx,int):
+        return
+    if idx<0: idx=0
+    if idx>6: idx=6
+    if idx!=machine_model:
+        machine_model=idx
+        State_change=1
+        _sync_page_ui()
+
+
 def Page_UP():#上一页
     global State_change,machine_model
     machine_model=machine_model+1
     State_change=1
     if machine_model>6:  # [v2.1.1 修复] 同步状态机翻页上限,使按钮也能翻到音乐页(第6页)
         machine_model=0
-    
+    _sync_page_ui()
+
 
 def Page_Down():#下一页
     global State_change,machine_model
@@ -838,6 +874,7 @@ def Page_Down():#下一页
     State_change=1
     if machine_model<0:
         machine_model=6  # [v2.1.1 修复] 同上,回绕到音乐页(第6页)
+    _sync_page_ui()
         
 def LCD_Change():#切换显示方向
     global LCD_Change_use
@@ -2079,10 +2116,10 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.1.1")#设置标题
+    root.title("USB屏幕助手 v2.2.0")#设置标题
     size_show=pyautogui.size()
-    # 标签页需要额外高度，窗口略微加高
-    win_h = Show_H + 150
+    # 标签页 + 底部页面选择按钮需要额外高度，窗口加高
+    win_h = Show_H + 205
     Show_X=int(size_show.width/2)-int(Show_W/2)
     Show_Y=int(size_show.height/2)-int(win_h/2)
     root.geometry(str(Show_W)+"x"+str(win_h)+"+"+str(Show_X)+"+"+str(Show_Y))#主窗口的大小以及在显示器上的位置
@@ -2169,6 +2206,22 @@ def UI_Page():#进行图像界面显示
     Text1=tk.Text(tab_main,width=23,height=4)
     Text1.place(x=5,y=300,anchor="w")
     Text1.delete(1.0,END)
+
+    # [v2.2 新增] 底部"直接选择页面"：7 个按钮一键跳转，当前页高亮
+    global PAGE_BTNS,PAGE_STATUS_VAR
+    page_frame=tk.LabelFrame(tab_main,text="直接选择页面",font=("Microsoft YaHei",8))
+    page_frame.place(x=5,y=385,anchor="w",width=488,height=76)
+    PAGE_BTNS=[]
+    for i,nm in enumerate(PAGE_NAMES):
+        col=i%4; row=i//4
+        b=tk.Button(page_frame,text=str(i+1)+". "+nm,width=10,height=1,
+                    command=lambda k=i:set_page(k))
+        b.grid(row=row,column=col,padx=3,pady=3,sticky="w")
+        PAGE_BTNS.append(b)
+    PAGE_STATUS_VAR=tk.StringVar(value="当前页: "+str(machine_model+1)+"/7  "+PAGE_NAMES[machine_model])
+    tk.Label(page_frame,textvariable=PAGE_STATUS_VAR,font=("Microsoft YaHei",9,"bold"),
+             fg="#c0392b").grid(row=2,column=0,columnspan=4,sticky="w",padx=3)
+    _sync_page_ui()
 
     # ---------------- 日志页 ----------------
     log_bar = tk.Frame(tab_log)
@@ -2257,7 +2310,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.1.1 · 音乐页版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.2.0 · 页面直选版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2422,7 +2475,7 @@ def Get_MSN_Device():#尝试获取MSN设备
             #    print("警告,无法关闭截图线程")
 
 def MSN_Device_1_State_machine():#MSN设备1的循环状态机
-    global machine_model,time_out,key_off,key_on,key_eff,State_change,s1,s2,s3,color_use,Label2, photo_path1,photo_path2,write_path1,write_path2,LCD_Change_use,LCD_Change_now,write_path3,write_path4,Img_data_use
+    global machine_model,time_out,key_off,key_on,key_eff,State_change,s1,s2,s3,color_use,Label2, photo_path1,photo_path2,write_path1,write_path2,LCD_Change_use,LCD_Change_now,write_path3,write_path4,Img_data_use,gif_num
     #print("State_machine"+str(machine_model))
     #if write_path1==1:
     if LCD_Change_now!=LCD_Change_use:#显示方向与设置不符合
@@ -2449,8 +2502,14 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
     if(write_path4==1):
         Write_Flash_hex_fast(0,Img_data_use)
         write_path4=0
-        State_change=1 
-        
+        # [v2.2 修复] 动图烧录后自动切回动图页并强制从第0帧重放。
+        # 设备上电时才会重建动图索引,若仍是旧动图,需拔插USB重新上电一次。
+        machine_model=0
+        gif_num=0
+        State_change=1
+        _sync_page_ui()
+        print("[动图] 新动图已写入Flash(页0~3599),已切回动图页从第0帧播放。")
+        print("[动图] 若屏幕仍显示旧动图: 请拔下USB重新插上(设备需重新上电才会加载新动图),或在底部按钮重新点选\"1.动图\"。")
     if(time_out==1):
         time_out=0
         if(Read_ADC_CH(9)<ADC_det):#按键按下
@@ -2466,6 +2525,7 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
             if(machine_model>6):
                 machine_model=0
             State_change=1
+            _sync_page_ui()  # [v2.2] 物理按键翻页也同步高亮
     elif(machine_model==0):
         show_gif()
     elif(machine_model==1):
@@ -2490,9 +2550,9 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.1.1 (2026-12-13) · 音乐页/烧录进度 <<<")
-print("  >>> 修复: 上一页/下一页按钮现也可翻到音乐页(第7页) <<<")
-print("  >>> 若你看到的不是 v2.1.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 程序版本 v2.2.0 (2026-12-13) · 页面直选版 <<<")
+print("  >>> 新增: 底部7个页面按钮可一键直选 / 当前页高亮 / 动图烧录后自动回动图页 <<<")
+print("  >>> 若你看到的不是 v2.2.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
