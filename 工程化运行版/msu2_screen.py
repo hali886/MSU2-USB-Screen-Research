@@ -69,16 +69,61 @@ _smtc_lock = threading.Lock()
 SMTC_ENABLED = [True]  # 可在设置页关闭
 
 
+def _await_winrt(op, timeout=5.0):
+    """[v2.4.1] 兼容不同 winsdk/winrt 版本的异步操作等待。
+
+    - 老版 winsdk: IAsyncOperation 被扩展了 .get()，同步阻塞返回。
+    - 新版 winrt/winsdk: IAsyncOperation 实现 __await__，没有 .get()，
+      必须在 asyncio 事件循环里 await（用户截图报的正是这个错）。
+    两种都试，任一成功即返回结果；全部失败返回 None。
+    """
+    if op is None:
+        return None
+    # 方式1: 老版 .get()
+    try:
+        getter = getattr(op, "get", None)
+        if callable(getter):
+            return getter()
+    except Exception:
+        pass
+    # 方式2: 新版 __await__ —— 用独立事件循环
+    try:
+        import asyncio
+        async def _wrap():
+            return await op
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                loop = None
+        except Exception:
+            loop = None
+        own = False
+        if loop is None or loop.is_closed():
+            loop = asyncio.new_event_loop()
+            own = True
+        try:
+            return loop.run_until_complete(asyncio.wait_for(_wrap(), timeout))
+        finally:
+            if own:
+                loop.close()
+    except Exception:
+        return None
+
+
 def _smtc_stream_to_image(thumbref):
     """把 SMTC 的封面流引用转成 PIL Image。失败返回 None。"""
     try:
-        stream = thumbref.open_read_async().get()
+        stream = _await_winrt(thumbref.open_read_async())
+        if stream is None:
+            return None
         sz = int(stream.size)
         if sz <= 0 or sz > 8 * 1024 * 1024:
             return None
         from winsdk.windows.storage.streams import DataReader
         reader = DataReader(stream)
-        reader.load_async(sz).get()
+        if _await_winrt(reader.load_async(sz)) is None and sz > 0:
+            # load_async 有些版本返回 None 也是正常完成,不据此放弃
+            pass
         data = bytes(reader.read_bytes(sz))
         im = Image.open(_io.BytesIO(data)).convert("RGB")
         return im
@@ -102,7 +147,7 @@ def _smtc_poll_loop():
                 time.sleep(1.5)
                 continue
             if mgr is None:
-                mgr = _SMTCMgr.request_async().get()
+                mgr = _await_winrt(_SMTCMgr.request_async())
             if mgr is None:
                 time.sleep(1.5)
                 continue
@@ -122,7 +167,7 @@ def _smtc_poll_loop():
             diag_lines = ["媒体会话数: %d" % len(sessions)]
             for s in sessions:
                 try:
-                    p = s.try_get_media_properties_async().get()
+                    p = _await_winrt(s.try_get_media_properties_async())
                 except Exception:
                     continue
                 t = (p.title or "").strip() if p else ""
@@ -2217,7 +2262,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.4.0")#设置标题
+    root.title("USB屏幕助手 v2.4.1")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮需要额外高度，窗口加高
     win_h = Show_H + 205
@@ -2430,7 +2475,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.4.0 · 退出无残留版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.4.1 · SMTC接口修复版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2681,10 +2726,11 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.4.0 (2026-12-13) · 退出无残留版 <<<")
-print("  >>> 修复: 退出后残留进程 —— 所有线程改守护 + Timer链切断 + os._exit强制退出 <<<")
-print("  >>> 保留: SMTC遍历会话找网易云 / SMTC诊断按钮 / 动图容量自检 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.4.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 程序版本 v2.4.1 (2026-12-13) · SMTC接口修复版 <<<")
+print("  >>> 修复: SMTC异步接口 —— 兼容新版winsdk的__await__(不再只依赖.get()) <<<")
+print("  >>> 解决: 诊断报'IAsyncOperation object has no attribute get' <<<")
+print("  >>> 保留: 遍历会话找网易云 / SMTC诊断 / 退出无残留 / 动图自检 / 页面直选 <<<")
+print("  >>> 若你看到的不是 v2.4.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
