@@ -395,6 +395,9 @@ DEFAULT_SETTINGS = {
 }
 SETTINGS = dict(DEFAULT_SETTINGS)
 
+# [v2.4 修复] 全局退出标志：用于停止 Timer 链与截图线程，确保进程能干净退出
+_APP_EXITING = [False]
+
 
 def load_settings():
     global SETTINGS
@@ -576,6 +579,8 @@ def _tray_open_log(icon=None, item=None):
 
 
 def _do_quit():
+    # [v2.4 修复] 进程残留：设置退出标志→停Timer链→停托盘→销毁窗口→强制退出。
+    _APP_EXITING[0] = True
     try:
         timer1.cancel()
     except Exception:
@@ -585,11 +590,25 @@ def _do_quit():
             _tray_icon.stop()
     except Exception:
         pass
-    _release_single_instance()
+    try:
+        _release_single_instance()
+    except Exception:
+        pass
     try:
         root.destroy()
     except Exception:
         pass
+    # 兜底：0.3秒后无论如何强制结束整个进程(含所有残留线程)。
+    # Windows 下 sys.exit 只结束主线程,非daemon线程会拖住进程;os._exit 直接终止进程。
+    def _force_exit():
+        try:
+            os._exit(0)
+        except Exception:
+            pass
+    try:
+        threading.Timer(0.3, _force_exit).start()
+    except Exception:
+        _force_exit()
 
 
 def _tray_quit(icon=None, item=None):
@@ -1839,8 +1858,11 @@ def LCD_Color_set(LCD_X,LCD_Y,LCD_X_Size,LCD_Y_Size,F_Color):#对指定区域进
             break
 def TIM1():#接收数据
     global timer1,time_out
+    if _APP_EXITING[0]:  # [v2.4] 退出时不再续接Timer，切断定时器链
+        return
     time_out=1
     timer1=threading.Timer(0.2,TIM1)#创建定时器,延时为1秒
+    timer1.daemon=True  # [v2.4] 守护定时器，不阻塞进程退出
     timer1.start()
 
 
@@ -2195,7 +2217,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.3.0")#设置标题
+    root.title("USB屏幕助手 v2.4.0")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮需要额外高度，窗口加高
     win_h = Show_H + 205
@@ -2408,7 +2430,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.3.0 · SMTC修复+动图诊断版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.4.0 · 退出无残留版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2439,6 +2461,7 @@ def Get_MSN_Device():#尝试获取MSN设备
         pass
     port_list = list(serial.tools.list_ports.comports())#查询所有串口
     Thread1=threading.Thread(target=Screen_Date_get)
+    Thread1.daemon=True  # [v2.4] 重建的截图线程也必须是守护线程，否则退出残留
     if len(port_list) == 0:
         print('未检测到串口,请确保设备已连接到电脑')
         #Label1.config(text="设备已连接",bg="GREEN")
@@ -2658,10 +2681,10 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.3.0 (2026-12-13) · SMTC修复+动图诊断版 <<<")
-print("  >>> 修复: SMTC遍历所有媒体会话找网易云(不再只读current) / 设置页新增SMTC诊断按钮 <<<")
-print("  >>> 动图: 烧录后容量自检日志 + 页面直选 + 字库空间冲突排查提示 <<<")
-print("  >>> 若你看到的不是 v2.3.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 程序版本 v2.4.0 (2026-12-13) · 退出无残留版 <<<")
+print("  >>> 修复: 退出后残留进程 —— 所有线程改守护 + Timer链切断 + os._exit强制退出 <<<")
+print("  >>> 保留: SMTC遍历会话找网易云 / SMTC诊断按钮 / 动图容量自检 / 页面直选 <<<")
+print("  >>> 若你看到的不是 v2.4.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
@@ -2694,6 +2717,7 @@ D=0
 
 
 timer1=threading.Timer(0.2,TIM1)
+timer1.daemon=True  # [v2.4] 定时器设为守护线程，不阻塞退出
 time_out=0
 CPU=0
 FC=BLUE
@@ -2718,7 +2742,9 @@ photo_path3=""
 photo_path4=""
 
 Thread1=threading.Thread(target=Screen_Date_get)
+Thread1.daemon=True  # [v2.4] 截图线程 while(1) 不再阻塞进程退出
 Thread2=threading.Thread(target=UI_Page)
+Thread2.daemon=True  # [v2.4] UI线程设为守护线程
 
 
 
@@ -2744,7 +2770,11 @@ def main():
                     try: stopper()
                     except Exception: pass
             _release_single_instance()
-            sys.exit(0)
+            # [v2.4] 强制退出整个进程，避免非daemon线程/串口句柄拖住导致残留
+            try:
+                os._exit(0)
+            except Exception:
+                sys.exit(0)
         if Device_State == 0:
             Get_MSN_Device()
             time.sleep(0.4)  # 未连接时降低扫描频率,避免反复开关串口导致端口占用
