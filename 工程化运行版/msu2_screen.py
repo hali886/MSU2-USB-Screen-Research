@@ -62,7 +62,9 @@ except Exception as _e:
 SMTC_STATE = {
     "title": "", "artist": "", "album": "", "status": "",
     "position": 0.0, "duration": 0.0, "cover": None, "updated": 0.0,
+    "sessions": 0, "diag": "", "chosen": "",
 }
+SMTC_DIAG = [""]  # 最近一次诊断文本（设置页/日志可查）
 _smtc_lock = threading.Lock()
 SMTC_ENABLED = [True]  # 可在设置页关闭
 
@@ -85,8 +87,15 @@ def _smtc_stream_to_image(thumbref):
 
 
 def _smtc_poll_loop():
-    """守护线程：每 1.5 秒轮询一次系统当前媒体会话。"""
+    """守护线程：每 1.5 秒轮询系统媒体会话。
+
+    [v2.3 修复] 不再只取 get_current_session()——Windows 上若同时存在多个
+    媒体源(浏览器/系统音/网易云),current 往往不是网易云,导致一直读到空。
+    改为遍历 get_sessions() 全部会话,评分挑出"正在播放且信息最全"的那个,
+    并把每个会话写进诊断文本,便于排查(设置页可复制)。
+    """
     mgr = None
+    last_diag = ""
     while True:
         try:
             if not SMTC_ENABLED[0]:
@@ -94,23 +103,85 @@ def _smtc_poll_loop():
                 continue
             if mgr is None:
                 mgr = _SMTCMgr.request_async().get()
-            sess = mgr.get_current_session() if mgr else None
-            if sess is None:
+            if mgr is None:
+                time.sleep(1.5)
+                continue
+
+            # 收集所有会话
+            try:
+                sessions = list(mgr.get_sessions())
+            except Exception:
+                sessions = []
+            try:
+                cur = mgr.get_current_session()
+            except Exception:
+                cur = None
+
+            best = None
+            best_score = -1
+            diag_lines = ["媒体会话数: %d" % len(sessions)]
+            for s in sessions:
+                try:
+                    p = s.try_get_media_properties_async().get()
+                except Exception:
+                    continue
+                t = (p.title or "").strip() if p else ""
+                a = (p.artist or "").strip() if p else ""
+                src = ""
+                try:
+                    src = str(s.source_app_user_model_id or "")
+                except Exception:
+                    pass
+                st = ""
+                try:
+                    st = str(s.get_playback_info().playback_status)
+                except Exception:
+                    pass
+                # 评分：正在播放 +3,有标题 +2,有歌手 +1,是 current +1
+                score = 0
+                if "PLAYING" in st.upper():
+                    score += 3
+                if t:
+                    score += 2
+                if a:
+                    score += 1
+                try:
+                    if cur is not None and s == cur:
+                        score += 1
+                except Exception:
+                    pass
+                short_src = src.split("!")[-1][:28]
+                diag_lines.append("  - %s | %s | %s" % (short_src, st.replace("GlobalSystemMediaTransportControlsSessionPlaybackStatus.", ""), (t[:18] or "<无标题>")))
+                if score > best_score:
+                    best_score = score
+                    best = (s, p)
+
+            diag = "\n".join(diag_lines)
+            if diag != last_diag:
+                last_diag = diag
+                try:
+                    print("[SMTC诊断] " + diag.replace("\n", " / "))
+                except Exception:
+                    pass
+
+            if best is None or best_score <= 0:
                 with _smtc_lock:
                     SMTC_STATE["title"] = ""
                     SMTC_STATE["cover"] = None
+                    SMTC_STATE["sessions"] = len(sessions)
+                    SMTC_STATE["diag"] = " | ".join(diag_lines)
                     SMTC_STATE["updated"] = time.time()
                 time.sleep(1.5)
                 continue
-            props = sess.try_get_media_properties_async().get()
-            title = props.title or ""
-            artist = props.artist or ""
-            album = props.album or ""
+
+            sess, props = best
+            title = (props.title or "") if props else ""
+            artist = (props.artist or "") if props else ""
+            album = (props.album or "").strip() if props else ""
             status = ""
             position = duration = 0.0
             try:
-                pi = sess.get_playback_info()
-                status = str(pi.playback_status)
+                status = str(sess.get_playback_info().playback_status)
             except Exception:
                 pass
             try:
@@ -121,18 +192,26 @@ def _smtc_poll_loop():
                 pass
             cover = None
             try:
-                if props.thumbnail is not None:
+                if props is not None and props.thumbnail is not None:
                     cover = _smtc_stream_to_image(props.thumbnail)
+            except Exception:
+                pass
+            chosen = ""
+            try:
+                chosen = str(sess.source_app_user_model_id or "")
             except Exception:
                 pass
             with _smtc_lock:
                 SMTC_STATE.update(title=title, artist=artist, album=album,
                                   status=status, position=position,
                                   duration=duration, cover=cover,
+                                  sessions=len(sessions), chosen=chosen,
+                                  diag=" | ".join(diag_lines),
                                   updated=time.time())
-        except Exception:
+        except Exception as _e:
             with _smtc_lock:
                 SMTC_STATE["updated"] = time.time()
+                SMTC_STATE["diag"] = "读取异常: %s" % _e
         time.sleep(1.5)
 
 
@@ -2116,7 +2195,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.2.0")#设置标题
+    root.title("USB屏幕助手 v2.3.0")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮需要额外高度，窗口加高
     win_h = Show_H + 205
@@ -2305,12 +2384,31 @@ def UI_Page():#进行图像界面显示
     tk.Checkbutton(tab_set, text="读取音乐播放信息(系统媒体/SMTC,用于音乐页)",
                    variable=smtc_var, command=_on_smtc_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
 
+    def _show_smtc_diag():
+        snap = get_smtc_snapshot()
+        msg = "当前识别到的媒体会话：\n\n"
+        msg += snap.get("diag") or "（暂无，请播放网易云几秒后再点）"
+        msg += "\n\n选中来源: " + (snap.get("chosen") or "<无>")
+        msg += "\n选中标题: " + (snap.get("title") or "<无>")
+        msg += "\n\n—— 若列表为空或没有网易云 ——\n"
+        msg += "1) 网易云音乐需开启「设置 → 允许操作系统媒体控制/桌面歌词」\n"
+        msg += "2) 先播放一首歌,等几秒再点本按钮\n"
+        msg += "3) 确认网易云版本较新(旧版不注册 SMTC)\n"
+        try:
+            _mb.showinfo("SMTC 诊断", msg)
+        except Exception:
+            print("[SMTC诊断]", msg)
+        print("[SMTC诊断] 用户手动触发:\n" + msg)
+
+    tk.Button(tab_set, text="SMTC 诊断（查为什么读不到网易云）",
+              command=_show_smtc_diag).pack(anchor="w", padx=26, pady=4)
+
     tk.Button(tab_set, text="打开日志文件", command=lambda: _tray_open_log()).pack(anchor="w", padx=26, pady=6)
     tk.Label(tab_set, text="配置文件：" + CONFIG_PATH, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.2.0 · 页面直选版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.3.0 · SMTC修复+动图诊断版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -2503,13 +2601,23 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
         Write_Flash_hex_fast(0,Img_data_use)
         write_path4=0
         # [v2.2 修复] 动图烧录后自动切回动图页并强制从第0帧重放。
-        # 设备上电时才会重建动图索引,若仍是旧动图,需拔插USB重新上电一次。
         machine_model=0
         gif_num=0
         State_change=1
         _sync_page_ui()
-        print("[动图] 新动图已写入Flash(页0~3599),已切回动图页从第0帧播放。")
-        print("[动图] 若屏幕仍显示旧动图: 请拔下USB重新插上(设备需重新上电才会加载新动图),或在底部按钮重新点选\"1.动图\"。")
+        # [v2.3] 容量与写入自检日志：定位"烧了却是旧图"
+        try:
+            _n=len(Img_data_use); _pages=_n//256+(1 if _n%256 else 0)
+            print("[动图] 写入数据 %d 字节 / %d 页 (动图区共3600页, Flash总共4096页)" % (_n,_pages))
+            print("[动图] 已切回动图页从第0帧播放。")
+        except Exception:
+            pass
+        print("[动图] === 若仍是旧动图,按顺序排查 ===")
+        print("[动图] 1) 拔下USB再插上,让设备重新上电加载新Flash数据(最常用)。")
+        print("[动图] 2) 若你烧过汉字库(255KB): 字库与动图共用4096页Flash,空间会冲突,")
+        print("[动图]    后烧的会覆盖先烧的。字库建议只烧一次,动图烧完后不要再烧字库。")
+        print("[动图] 3) 图片必须齐全 A0~A35 且格式统一(JPG/PNG/BMP),建议≤2000x1000。")
+        print("[动图] 4) 也可点底部\"1.动图\"按钮强制重新从第0帧播放。")
     if(time_out==1):
         time_out=0
         if(Read_ADC_CH(9)<ADC_det):#按键按下
@@ -2550,9 +2658,10 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.2.0 (2026-12-13) · 页面直选版 <<<")
-print("  >>> 新增: 底部7个页面按钮可一键直选 / 当前页高亮 / 动图烧录后自动回动图页 <<<")
-print("  >>> 若你看到的不是 v2.2.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 程序版本 v2.3.0 (2026-12-13) · SMTC修复+动图诊断版 <<<")
+print("  >>> 修复: SMTC遍历所有媒体会话找网易云(不再只读current) / 设置页新增SMTC诊断按钮 <<<")
+print("  >>> 动图: 烧录后容量自检日志 + 页面直选 + 字库空间冲突排查提示 <<<")
+print("  >>> 若你看到的不是 v2.3.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
