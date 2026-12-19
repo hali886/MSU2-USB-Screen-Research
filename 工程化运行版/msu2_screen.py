@@ -19,6 +19,10 @@ from tkinter import *#引入UI库
 import tkinter.filedialog#用于获取文件路径
 import tkinter.colorchooser  # [v2.6.6] 歌词颜色选择
 from PIL import Image#引入PIL库进行图像处理
+try:
+    from PIL import ImageTk as _ImageTk  # [v2.6.7] 背景预览
+except Exception:
+    _ImageTk = None
 import sys#用于关闭程序
 
 # ============================================================
@@ -1063,8 +1067,94 @@ def _gradient_bg(theme, w=160, h=80, strength=0.30):
     return bg
 
 
+# [v2.6.7] 背景图缓存：每帧都要新建背景，缓存解码后的底图，返回副本避免被绘制污染
+_BG_CACHE = {"key": None, "img": None}
+
+
+def _bg_cache_clear():
+    _BG_CACHE["key"] = None
+    _BG_CACHE["img"] = None
+
+
+def _cover_fit(im, w, h):
+    """等比缩放到覆盖 w×h，再中心裁剪，保证任意分辨率不拉伸、不溢出。"""
+    iw, ih = im.size
+    if iw <= 0 or ih <= 0:
+        return Image.new("RGB", (w, h), (8, 8, 14))
+    scale = max(w / float(iw), h / float(ih))
+    nw, nh = max(1, int(iw * scale + 0.5)), max(1, int(ih * scale + 0.5))
+    try:
+        resample = getattr(Image, "LANCZOS", getattr(Image, "BICUBIC", 3))
+    except Exception:
+        resample = 3
+    im = im.resize((nw, nh), resample)
+    left, top = (nw - w) // 2, (nh - h) // 2
+    return im.crop((left, top, left + w, top + h))
+
+
+def _apply_dim(im, dim):
+    """叠黑色遮罩，让背景图上的文字保持可读。"""
+    try:
+        d = max(0, min(85, int(dim)))
+    except Exception:
+        d = 40
+    if d <= 0:
+        return im
+    return Image.blend(im, Image.new("RGB", im.size, (0, 0, 0)), d / 100.0)
+
+
+def _custom_gradient_bg(top_hex, bottom_hex, w=160, h=80):
+    """[v2.6.7] 自定义起止色线性渐变（顶部 -> 底部），颜色所见即所得。"""
+    top = _hex_to_rgb(top_hex, (36, 16, 24))
+    bot = _hex_to_rgb(bottom_hex, (5, 5, 10))
+    im = Image.new("RGB", (w, h))
+    px = im.load()
+    for y in range(h):
+        t = y / float(max(1, h - 1))
+        t = t ** 0.85  # 顶部亮部多留一点，底部快速压暗
+        c = (int(top[0] * (1 - t) + bot[0] * t),
+             int(top[1] * (1 - t) + bot[1] * t),
+             int(top[2] * (1 - t) + bot[2] * t))
+        for x in range(w):
+            px[x, y] = c
+    return im
+
+
+def _image_bg():
+    """[v2.6.7] 读取用户背景图，等比覆盖裁剪 + 暗化；失败返回 None 回退主题渐变。"""
+    path = SETTINGS.get("music_bg_image", "")
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        st = os.stat(path)
+        dim = SETTINGS.get("music_bg_dim", 40)
+        key = (path, getattr(st, "st_mtime_ns", st.st_mtime), st.st_size, dim)
+    except Exception:
+        return None
+    if _BG_CACHE.get("key") != key:
+        try:
+            src = Image.open(path).convert("RGB")
+            im = _apply_dim(_cover_fit(src, 160, 80), dim)
+            _BG_CACHE["key"] = key
+            _BG_CACHE["img"] = im
+        except Exception as e:
+            print("[音乐页] 背景图读取失败，回退主题渐变: %s" % e)
+            return None
+    return _BG_CACHE["img"].copy()
+
+
 def _new_bg(theme):
-    """[v2.6.6] 统一的背景创建入口：开渐变用渐变，否则用原来的深色纯色。"""
+    """统一的背景创建入口：主题色渐变 / 自定义渐变 / 背景图片 / 纯色深色。"""
+    mode = SETTINGS.get("music_bg_mode", "theme")
+    if mode == "image":
+        im = _image_bg()
+        if im is not None:
+            return im
+    elif mode == "custom":
+        return _custom_gradient_bg(SETTINGS.get("music_bg_top", "#241018"),
+                                   SETTINGS.get("music_bg_bottom", "#05050A"))
+    elif mode == "solid":
+        return Image.new("RGB", (160, 80), (12, 12, 20))
     if SETTINGS.get("music_gradient_bg", True):
         return _gradient_bg(theme)
     return Image.new("RGB", (160, 80), (12, 12, 20))
@@ -1369,7 +1459,13 @@ DEFAULT_SETTINGS = {
     "lyric_offsets": {},     # "歌名|歌手" -> 秒
     # [v2.6.6] 音乐页外观：歌词高亮色(#RRGGBB)、背景渐变开关
     "lyric_color": "#FFEB78",        # 默认暖黄，和之前的 (255,235,120) 一致
-    "music_gradient_bg": True,       # 主题色渐变背景
+    "music_gradient_bg": True,       # 旧版主题色渐变开关（兼容保留）
+    # [v2.6.7] 音乐页背景：主题色渐变 / 自定义渐变 / 背景图片 / 纯色
+    "music_bg_mode": "theme",        # theme | custom | image | solid
+    "music_bg_top": "#241018",       # 自定义渐变顶部色
+    "music_bg_bottom": "#05050A",    # 自定义渐变底部色
+    "music_bg_image": "",            # 背景图路径（导入后统一存到程序目录 music_bg_user.png）
+    "music_bg_dim": 40,              # 背景图暗化程度 0~85，保证文字可读
 }
 
 
@@ -1397,6 +1493,9 @@ def load_settings():
                 for k in DEFAULT_SETTINGS:
                     if k in data:
                         SETTINGS[k] = data[k]
+                # [v2.6.7] 旧配置迁移：v2.6.6 只有“主题色渐变”开关
+                if "music_bg_mode" not in data and data.get("music_gradient_bg") is False:
+                    SETTINGS["music_bg_mode"] = "solid"
     except Exception:
         pass
     # [v2.6] 同步播放器配置到运行时状态
@@ -1553,12 +1652,92 @@ def music_set_lyric_color(hex_color):
 
 
 def music_toggle_gradient():
-    """[v2.6.6] 切换主题色渐变背景，返回当前是否开启。"""
-    val = not bool(SETTINGS.get("music_gradient_bg", True))
-    SETTINGS["music_gradient_bg"] = val
-    save_settings()
-    print("[音乐页] 渐变背景:", "开启" if val else "关闭")
+    """[v2.6.6 兼容] 切换主题色渐变背景，返回当前是否开启。"""
+    val = SETTINGS.get("music_bg_mode", "theme") != "theme"
+    music_set_bg_mode("theme" if val else "solid")
     return val
+
+
+_BG_MODE_NAMES = {
+    "theme": "主题色渐变", "custom": "自定义渐变色",
+    "image": "背景图片", "solid": "纯色深色",
+}
+_BG_MODE_KEYS = {v: k for k, v in _BG_MODE_NAMES.items()}
+
+
+def music_set_bg_mode(value):
+    """[v2.6.7] 设置背景模式，接受中文标签或英文 key。"""
+    key = _BG_MODE_KEYS.get(value, value)
+    if key not in _BG_MODE_NAMES:
+        return None
+    if key == "image" and not (SETTINGS.get("music_bg_image") and
+                               os.path.isfile(SETTINGS.get("music_bg_image", ""))):
+        print("[音乐页] 还没有背景图，请先点“选择背景图”")
+        return None
+    SETTINGS["music_bg_mode"] = key
+    SETTINGS["music_gradient_bg"] = (key == "theme")
+    _bg_cache_clear()
+    save_settings()
+    print("[音乐页] 背景模式:", _BG_MODE_NAMES[key])
+    return key
+
+
+def music_set_bg_color(which, hex_color):
+    """[v2.6.7] 设置自定义渐变顶色/底色（top|bottom），自动切到自定义渐变模式。"""
+    rgb = _hex_to_rgb(hex_color, None)
+    if rgb is None:
+        return
+    is_top = (which == "top")
+    key = "music_bg_top" if is_top else "music_bg_bottom"
+    SETTINGS[key] = "#%02X%02X%02X" % rgb
+    if SETTINGS.get("music_bg_mode") != "custom":
+        SETTINGS["music_bg_mode"] = "custom"
+        SETTINGS["music_gradient_bg"] = False
+    save_settings()
+    print("[音乐页] 渐变%s色: #%02X%02X%02X" % (
+        ("顶" if is_top else "底"), rgb[0], rgb[1], rgb[2]))
+
+
+def music_set_bg_image(path):
+    """[v2.6.7] 导入背景图：统一缩小并转存到程序目录，避免原图被删后失效。"""
+    if not path:
+        return False
+    try:
+        src = Image.open(path).convert("RGB")
+        src.thumbnail((1600, 1000))
+        target = os.path.join(PROGRAM_DIR, "music_bg_user.png")
+        src.save(target, "PNG")
+    except Exception as e:
+        print("[音乐页] 背景图导入失败: %s" % e)
+        return False
+    SETTINGS["music_bg_image"] = target
+    SETTINGS["music_bg_mode"] = "image"
+    SETTINGS["music_gradient_bg"] = False
+    _bg_cache_clear()
+    save_settings()
+    print("[音乐页] 背景图已导入:", target)
+    return True
+
+
+def music_clear_bg_image():
+    """[v2.6.7] 移除背景图，回到主题色渐变。"""
+    SETTINGS["music_bg_image"] = ""
+    SETTINGS["music_bg_mode"] = "theme"
+    SETTINGS["music_gradient_bg"] = True
+    _bg_cache_clear()
+    save_settings()
+    print("[音乐页] 背景图已移除，恢复主题色渐变")
+
+
+def music_set_bg_dim(value):
+    """[v2.6.7] 背景图暗化百分比（0~85）。"""
+    try:
+        v = max(0, min(85, int(value)))
+    except Exception:
+        return
+    SETTINGS["music_bg_dim"] = v
+    _bg_cache_clear()
+    save_settings()
 
 
 def music_open_cache_dir():
@@ -3421,7 +3600,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.6")#设置标题
+    root.title("USB屏幕助手 v2.6.7")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
     win_h = Show_H + 300
@@ -3689,7 +3868,7 @@ def UI_Page():#进行图像界面显示
     tk.Button(row3, text="重置", width=6,
               command=lyric_offset_reset).pack(side="left", padx=3)
 
-    # [v2.6.6] 外观：歌词颜色 + 渐变背景
+    # [v2.6.7] 外观：歌词颜色 + 背景（模式/自定义渐变/背景图/暗化/实时预览）
     row_look = tk.Frame(mbox); row_look.pack(anchor="w", padx=8, pady=2)
     tk.Label(row_look, text="歌词颜色:", font=("Microsoft YaHei", 9)).pack(side="left")
 
@@ -3706,15 +3885,100 @@ def UI_Page():#进行图像界面显示
     _lc_btn = tk.Button(row_look, text="选择颜色", width=10, command=_pick_lyric_color)
     _lc_btn.pack(side="left", padx=3)
     _lc_swatch = tk.Label(row_look, text="    ", width=3,
-                          bg="#%02X%02X%02X" % PLAYER_STATE.get("lyric_color", (255, 235, 120)))
+                          bg=SETTINGS.get("lyric_color", "#FFEB78"))
     _lc_swatch.pack(side="left", padx=2)
-    _grad_var = tk.IntVar(value=1 if SETTINGS.get("music_gradient_bg", True) else 0)
 
-    def _on_grad():
-        music_toggle_gradient()
+    bg_box = tk.LabelFrame(mbox, text=" 音乐页背景 ", font=("Microsoft YaHei", 9))
+    bg_box.pack(anchor="w", padx=8, pady=(4, 2), fill="x")
 
-    tk.Checkbutton(row_look, text="主题色渐变背景", variable=_grad_var,
-                   command=_on_grad, anchor="w").pack(side="left", padx=(10, 0))
+    _bg_mode_var = tk.StringVar(
+        value=_BG_MODE_NAMES.get(SETTINGS.get("music_bg_mode", "theme"), "主题色渐变"))
+
+    def _bg_refresh_preview():
+        if _ImageTk is None:
+            return
+        try:
+            _bg_prev  # 预览标签尚未创建时（初始化滑块）跳过
+            im = _new_bg(_theme_rgb()).resize((320, 160), Image.NEAREST)
+            ph = _ImageTk.PhotoImage(im)
+            _bg_prev._photo = ph
+            _bg_prev.config(image=ph, text="")
+        except Exception:
+            pass
+
+    def _on_bg_mode(_e=None):
+        music_set_bg_mode(_bg_mode_var.get())
+        _bg_refresh_preview()
+
+    row_bg1 = tk.Frame(bg_box); row_bg1.pack(anchor="w", padx=6, pady=2)
+    tk.Label(row_bg1, text="模式:", font=("Microsoft YaHei", 9)).pack(side="left")
+    _bg_combo = _ttk.Combobox(row_bg1, textvariable=_bg_mode_var,
+                              values=tuple(_BG_MODE_NAMES.values()), state="readonly", width=14)
+    _bg_combo.pack(side="left", padx=3)
+    _bg_combo.bind("<<ComboboxSelected>>", _on_bg_mode)
+    tk.Label(row_bg1, text="三个音乐页共用", font=("Microsoft YaHei", 8), fg="gray").pack(side="left", padx=4)
+
+    row_bg2 = tk.Frame(bg_box); row_bg2.pack(anchor="w", padx=6, pady=2)
+    tk.Label(row_bg2, text="自定义渐变:", font=("Microsoft YaHei", 9)).pack(side="left")
+
+    def _pick_bg(which, swatch):
+        is_top = (which == "top")
+        key = "music_bg_top" if is_top else "music_bg_bottom"
+        cur = SETTINGS.get(key, "#241018" if is_top else "#05050A")
+        chosen = tk.colorchooser.askcolor(color=cur,
+                                          title="选择渐变" + ("顶" if is_top else "底") + "色")
+        if chosen and chosen[1]:
+            music_set_bg_color(which, chosen[1])
+            swatch.config(bg=chosen[1])
+            _bg_mode_var.set("自定义渐变色")
+            _bg_refresh_preview()
+
+    _top_sw = tk.Label(row_bg2, text="    ", width=4, relief="ridge",
+                       bg=SETTINGS.get("music_bg_top", "#241018"))
+    _bot_sw = tk.Label(row_bg2, text="    ", width=4, relief="ridge",
+                       bg=SETTINGS.get("music_bg_bottom", "#05050A"))
+    tk.Button(row_bg2, text="顶色", width=6,
+              command=lambda: _pick_bg("top", _top_sw)).pack(side="left", padx=(4, 2))
+    _top_sw.pack(side="left")
+    tk.Button(row_bg2, text="底色", width=6,
+              command=lambda: _pick_bg("bottom", _bot_sw)).pack(side="left", padx=(8, 2))
+    _bot_sw.pack(side="left")
+
+    row_bg3 = tk.Frame(bg_box); row_bg3.pack(anchor="w", padx=6, pady=2)
+    tk.Label(row_bg3, text="背景图:", font=("Microsoft YaHei", 9)).pack(side="left")
+    _bg_path_var = tk.StringVar(value=os.path.basename(SETTINGS.get("music_bg_image", "")) or "未选择")
+
+    def _pick_bg_image():
+        p = tkinter.filedialog.askopenfilename(
+            title="选择音乐页背景图",
+            filetypes=[("图片文件", "*.png *.jpg *.jpeg *.bmp *.gif"), ("所有文件", "*.*")])
+        if p and music_set_bg_image(p):
+            _bg_path_var.set(os.path.basename(SETTINGS.get("music_bg_image", "")))
+            _bg_mode_var.set("背景图片")
+            _bg_refresh_preview()
+
+    def _clear_bg_image():
+        music_clear_bg_image()
+        _bg_path_var.set("未选择")
+        _bg_mode_var.set("主题色渐变")
+        _bg_refresh_preview()
+
+    tk.Button(row_bg3, text="选择图片", width=9, command=_pick_bg_image).pack(side="left", padx=(4, 2))
+    tk.Button(row_bg3, text="移除", width=6, command=_clear_bg_image).pack(side="left", padx=2)
+    tk.Label(row_bg3, textvariable=_bg_path_var, font=("Microsoft YaHei", 8), fg="gray",
+             width=22, anchor="w").pack(side="left", padx=3)
+    tk.Label(row_bg3, text="暗化", font=("Microsoft YaHei", 9)).pack(side="left")
+    _dim_scale = tk.Scale(row_bg3, from_=0, to=80, orient="horizontal", length=80,
+                          showvalue=True,
+                          command=lambda v: (music_set_bg_dim(v), _bg_refresh_preview()))
+    _dim_scale.set(SETTINGS.get("music_bg_dim", 40))
+    _dim_scale.pack(side="left", padx=2)
+
+    row_bg4 = tk.Frame(bg_box); row_bg4.pack(anchor="w", padx=6, pady=(2, 4))
+    _bg_prev = tk.Label(row_bg4, text="背景预览（点模式/颜色/图片实时更新）",
+                        font=("Microsoft YaHei", 8), fg="gray", relief="ridge", bd=1)
+    _bg_prev.pack(side="left")
+    _bg_refresh_preview()
 
     row4 = tk.Frame(mbox); row4.pack(anchor="w", padx=8, pady=(2, 6))
     tk.Label(row4, text="歌词/封面优先用本地缓存，缺了自动从官方接口下载并缓存。",
@@ -3727,7 +3991,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.6 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.7 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -3981,15 +4245,16 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.6 (2026-12-20) · 循环歌词+美化版 <<<")
+print("  >>> 程序版本 v2.6.7 (2026-12-19) · 自定义背景版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
-print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选(设置页) + 唱片美化(唱臂/纹路/高光) <<<")
+print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯色) + 实时预览 + 图片暗化 <<<")
+print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.6, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.7, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
