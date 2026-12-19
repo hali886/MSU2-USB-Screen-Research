@@ -102,7 +102,8 @@ PLAYER_STATE = {
     "pos_title": "",       # 当前进度对应的曲名（换歌重置）
     "pos_base": 0.0,       # 进度基准秒
     "pos_base_t": 0.0,     # 设定基准的时刻
-    "pos_wrapped": False,  # [v2.6.6] 本轮是否已检测过循环回绕（防重复重置）
+    "pos_wrapped": False,  # [v2.6.6] 旧版回绕标记（v2.7.2 起不再依赖，兼容保留）
+    "last_real_sp": 0.0,   # [v2.7.2] 上一次 SMTC 真实进度，用于检测循环回绕
     "paused": False,       # [v2.6.8] 是否处于暂停（进度冻结中）
     "paused_pos": 0.0,     # [v2.6.8] 暂停时冻结的进度秒数
     "arm_lift": 0.0,       # [v2.7.0] 唱臂抬起进度 0=搭在唱片上 1=抬到外侧托架
@@ -744,6 +745,7 @@ def _effective_position(title, status, smtc_pos, duration):
             PLAYER_STATE["pos_base"] = base
             PLAYER_STATE["pos_base_t"] = now
             PLAYER_STATE["pos_wrapped"] = False
+            PLAYER_STATE["last_real_sp"] = 0.0  # [v2.7.2] 恢复播放重置回绕基准
             print("[进度] 恢复播放，从 %.1fs 继续" % base)
             # 继续下面的换歌/回绕/校准逻辑；pos_title 未动，真换歌仍会归零
 
@@ -753,6 +755,7 @@ def _effective_position(title, status, smtc_pos, duration):
             PLAYER_STATE["pos_base"] = float(smtc_pos or 0.0)
             PLAYER_STATE["pos_base_t"] = now
             PLAYER_STATE["pos_wrapped"] = False
+            PLAYER_STATE["last_real_sp"] = 0.0  # [v2.7.2] 换歌重置回绕基准
             PLAYER_STATE["manual_pos_t"] = 0.0  # [v2.7.0] 换歌清除手动对齐
             return PLAYER_STATE["pos_base"]
 
@@ -760,49 +763,52 @@ def _effective_position(title, status, smtc_pos, duration):
         base = float(PLAYER_STATE.get("pos_base", 0.0))
         bt = float(PLAYER_STATE.get("pos_base_t", now))
 
+        # [v2.7.2 关键重写] 单曲循环回绕检测
+        # 旧版用 pos_wrapped 一次性标记：循环一次后置 True，解除条件却要求 sp>0，
+        # 而 SMTC 无进度的本地累加模式下 sp 恒为 0 -> 标记永不解除 -> 之后每轮都不再重置，
+        # 歌词就停在最后一行不滚。新版彻底不依赖这个标记，改为每轮都做：
+        #   情况A: SMTC 有真实进度 -> 检测"进度大幅回退"(从末尾掉回开头)即重置；
+        #   情况B: 本地累加/手动对齐 -> 用取模(local % dur)，每轮自动回到开头。
+        # 这样无论网易云给不给进度、是否手动对齐，每轮循环歌词都会重新滚。
+
         # [v2.7.0] 手动对齐优先：SMTC 无真实进度时，若用户刚手动对齐过，
         # 用「手动基准 + 从对齐时刻起的累加」作为进度，避免歌词与歌曲差很多。
-        # 手动对齐在换歌或 SMTC 重新给出真实进度后自动失效。
         manual_t = float(PLAYER_STATE.get("manual_pos_t", 0.0))
-        if sp <= 0.0 and manual_t > 0.0 and now - manual_t < 3600.0:
-            mbase = float(PLAYER_STATE.get("manual_pos_base", 0.0))
-            return mbase + (now - manual_t) if playing else mbase
+        manual_active = sp <= 0.0 and manual_t > 0.0 and now - manual_t < 3600.0
 
-        local_est = base + (now - bt) if playing else base
-        wrapped = bool(PLAYER_STATE.get("pos_wrapped", False))
-
-        # [v2.6.6 关键修复] 单曲循环回绕检测：
-        #   循环时 SMTC 的 position 会从末尾(如 200s)瞬间掉回 0，本地估算还停在末尾。
-        #   检测到"真实进度突然远小于估算值"(回绕) 或 "本地估算已超过总时长"(本地模式循环)，
-        #   就把进度重置到开头，歌词从第一行重新滚动。加 dur*0.6 阈值避免把正常拖动误判为循环。
-        if dur > 0 and playing and not wrapped:
-            if sp >= 0.0 and local_est > dur * 0.6 and sp < local_est - dur * 0.3:
-                # 情况A：网易云给了真实进度，循环回开头（大进度 -> 小进度）
-                base, bt = sp, now
-                PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = base, bt
-                PLAYER_STATE["pos_wrapped"] = True
-                return sp
-            if sp <= 0.0 and local_est >= dur:
-                # 情况B：网易云一直不给进度，本地累加超过总时长 -> 循环回开头
-                base, bt = 0.0, now
-                PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = base, bt
-                PLAYER_STATE["pos_wrapped"] = True
-                return 0.0
-        # 回绕后音乐重新播放一小段(position 回升)就解除标记，允许下一轮再检测
-        if wrapped and sp > 0.0 and sp < dur * 0.3:
-            PLAYER_STATE["pos_wrapped"] = False
-
-        # SMTC 给了真实进度且与本地估算偏差较大（>1.5s，含拖动进度条），以 SMTC 为准
-        if sp > 0.0 and abs(sp - local_est) > 1.5:
-            base, bt = sp, now
-            PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = base, bt
+        # ---- 情况A：SMTC 有真实进度 ----
+        if sp > 0.0:
+            # 记录上一次真实进度，用于检测回绕（末尾 -> 开头）
+            prev_sp = float(PLAYER_STATE.get("last_real_sp", 0.0))
+            if dur > 0 and prev_sp > dur * 0.6 and sp < prev_sp - dur * 0.35:
+                # 进度大回退 = 循环回到开头，重置歌词
+                print("[进度] 检测到循环回绕(%.1f->%.1fs)，歌词重新滚动" % (prev_sp, sp))
+                PLAYER_STATE["manual_pos_t"] = 0.0  # 循环后清掉手动对齐
+            PLAYER_STATE["last_real_sp"] = sp
+            PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = sp, now
+            PLAYER_STATE["manual_pos_t"] = 0.0  # 有真实进度，手动对齐自动失效
             return sp
-        # 无真实进度或偏差小：本地累加（播放走、暂停停）
-        if sp > 0.0 and not playing:
-            return sp  # 暂停且有真实进度，冻结在真实值
-        if playing:
-            return base + (now - bt)
-        return base
+
+        # ---- 情况B：SMTC 无进度，本地累加（含手动对齐）----
+        if manual_active:
+            mbase = float(PLAYER_STATE.get("manual_pos_base", 0.0))
+            local = mbase + (now - manual_t)
+        else:
+            local = base + (now - bt)
+
+        if dur > 0 and local >= dur:
+            # 本地进度超过总时长 -> 循环，取模回到开头，歌词重新滚
+            wrapped_local = local % dur
+            print("[进度] 本地循环(%.1f -> %.1fs)，歌词重新滚动" % (local, wrapped_local))
+            # 同步回基准，保证下一轮继续正确累加；手动对齐也一起归位
+            PLAYER_STATE["pos_base"] = wrapped_local
+            PLAYER_STATE["pos_base_t"] = now
+            if manual_active:
+                PLAYER_STATE["manual_pos_base"] = wrapped_local
+                PLAYER_STATE["manual_pos_t"] = now
+            return wrapped_local
+
+        return local
 
 
 def _current_lyric(title, artist, position):
@@ -1100,6 +1106,49 @@ def _scroll_text(draw, text, font, max_w, speed=2.0):
         return text[:12]
 
 
+def _marquee_text(draw, text, font, max_w, phase, speed=1.6, hold=1.2):
+    """[v2.7.2] 长歌词左右滚动（往复走马灯）：
+       - 文字宽度 <= max_w：原样返回（短句不滚）
+       - 超宽：按 phase（秒，用播放进度）平滑左右往复滚动，到两端各停顿 hold 秒
+       - 暂停时 phase 冻结，滚动自然停住。返回可直接 draw.text 的字符串。"""
+    text = str(text or "")
+    if font is None or not text:
+        return text
+    try:
+        bb0 = draw.textbbox((0, 0), text, font=font)
+        tw = bb0[2] - bb0[0]
+        if tw <= max_w:
+            return text
+        room = tw - max_w                      # 可滚动的像素距离
+        travel = max(0.4, room / 12.0)         # 单程滚动时间（秒），长句慢一点
+        cycle = 2 * travel + 2 * hold          # 一个来回+两端停顿
+        u = (float(phase or 0.0) % cycle)
+        if u < hold:
+            off = 0.0                          # 左端停顿
+        elif u < hold + travel:
+            off = (u - hold) / travel          # 向左滚 0->1
+        elif u < hold + travel + hold:
+            off = 1.0                          # 右端停顿
+        else:
+            off = 1.0 - (u - hold - travel - hold) / travel  # 向右滚 1->0
+        off = max(0.0, min(1.0, off))
+        px = int(room * off)
+        # 按像素偏移裁出可见字串：从头累加字符宽度，跳过被滚出的部分
+        out = ""
+        consumed = 0
+        for ch in text:
+            cw = draw.textbbox((0, 0), ch, font=font)[2] - draw.textbbox((0, 0), ch, font=font)[0]
+            if consumed + cw <= px:
+                consumed += cw
+                continue
+            out += ch
+            if draw.textbbox((0, 0), out, font=font)[2] - draw.textbbox((0, 0), out, font=font)[0] >= max_w:
+                break
+        return out or text[:1]
+    except Exception:
+        return text[:12]
+
+
 def _theme_rgb():
     """主题色：来自调色模块，太暗则提亮。"""
     try:
@@ -1350,9 +1399,10 @@ def _page_player(snap, angle, playing, theme):
         a_disp = _fit_text(draw, ("♪ " + artist) if artist else "♪ 未知歌手", f_small, avail, 9)
         draw.text((x0, 15), a_disp, font=f_small, fill=theme)
         # 三行歌词：行距压紧，避免中文大字体挤到状态行
+        # [v2.7.2] 当前高亮行长句左右滚动（用播放进度当相位，暂停即停），上下行仍静态裁剪
         if lp:
             draw.text((x0, 27), _fit_text(draw, lp, f_small, avail, 9), font=f_small, fill=(105, 105, 118))
-        draw.text((x0, 37), _fit_text(draw, lc, f_lyric, avail, 8), font=f_lyric, fill=_lyric_rgb())
+        draw.text((x0, 37), _marquee_text(draw, lc, f_lyric, avail, position), font=f_lyric, fill=_lyric_rgb())
         if ln:
             draw.text((x0, 49), _fit_text(draw, ln, f_small, avail, 9), font=f_small, fill=(105, 105, 118))
         # 状态 + 时间合并成一行（y=61），进度条移到最底（y=72）
@@ -1376,6 +1426,7 @@ def _page_lyric(snap, playing, theme):
     title = snap.get("title") or ""
     artist = snap.get("artist") or ""
     lp, lc, ln = (snap.get("lyric_prev") or "", snap.get("lyric_cur") or "", snap.get("lyric_next") or "")
+    position = snap.get("position") or 0.0  # [v2.7.2] 长歌词滚动相位
     f_t = _smtc_font(10)
     f_p = _smtc_font(12)
     f_c = _smtc_font(15)
@@ -1391,9 +1442,14 @@ def _page_lyric(snap, playing, theme):
     # 居中三行歌词：上 / 当前(大,高亮) / 下
     if lc or lp or ln:
         draw.text((6, 22), _fit_text(draw, lp, f_p, 148, 14), font=f_p, fill=(95, 95, 108))
-        cw = draw.textbbox((0, 0), lc, font=f_c)[2] if f_c else len(lc) * 8
-        draw.text(((160 - min(cw, 148)) // 2, 37), _fit_text(draw, lc, f_c, 148, 11),
-                  font=f_c, fill=_lyric_rgb())
+        # [v2.7.2] 当前大歌词：超宽左右滚动，短句仍居中
+        cw = draw.textbbox((0, 0), lc, font=f_c)[2] - draw.textbbox((0, 0), lc, font=f_c)[0] if f_c else len(lc) * 8
+        cdisp = _marquee_text(draw, lc, f_c, 148, position)
+        if cw <= 148:
+            cx = (160 - cw) // 2
+        else:
+            cx = 6
+        draw.text((cx, 37), cdisp, font=f_c, fill=_lyric_rgb())
         draw.text((6, 60), _fit_text(draw, ln, f_p, 148, 14), font=f_p, fill=(95, 95, 108))
     else:
         draw.text((30, 40), "♪ 暂无歌词 ♪", font=f_p, fill=(120, 120, 135))
@@ -3759,7 +3815,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.7.1")#设置标题
+    root.title("USB屏幕助手 v2.7.2")#设置标题
     size_show=pyautogui.size()
     # [v2.7.0] 音乐控制区拆到独立「音乐」标签页 + 各页可滚动，窗口恢复正常高度
     win_h = min(size_show.height - 60, Show_H + 260)
@@ -4182,7 +4238,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(set_body, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.7.1 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
+    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.7.2 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4436,11 +4492,12 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.7.1 (2026-12-19) · 暗化全模式生效 + 按钮修复版 <<<")
+print("  >>> 程序版本 v2.7.2 (2026-12-19) · 长歌词滚动 + 单曲循环修复版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
+print("  >>> v2.7.2: 长歌词左右滚动(暂停即停) + 单曲循环每轮重滚(修复标记死锁) <<<")
 print("  >>> v2.7.1: 暗化对所有背景模式生效(拖滑块即时预览) + 进度对齐提示换行 + 按钮健壮性 <<<")
 print("  >>> v2.7.0: 独立「音乐」设置页+各页可滚动 + 暂停唱针抬起 + SMTC进度兼容/手动对齐 <<<")
 print("  >>> v2.6.9: 背景面板移到设置页音乐区顶部 + 窗口加高 + 预览缩小 <<<")
@@ -4449,7 +4506,7 @@ print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯�
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.7.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.7.2, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
