@@ -103,6 +103,8 @@ PLAYER_STATE = {
     "pos_base": 0.0,       # 进度基准秒
     "pos_base_t": 0.0,     # 设定基准的时刻
     "pos_wrapped": False,  # [v2.6.6] 本轮是否已检测过循环回绕（防重复重置）
+    "paused": False,       # [v2.6.8] 是否处于暂停（进度冻结中）
+    "paused_pos": 0.0,     # [v2.6.8] 暂停时冻结的进度秒数
     "lyric_color": (255, 235, 120),  # [v2.6.6] 歌词高亮色 RGB（设置页可选）
 }
 _player_lock = threading.Lock()
@@ -330,10 +332,13 @@ def _smtc_poll_loop():
                 # [v2.6] SMTC 没读到有效会话 -> 窗口标题兜底
                 wt, wa = _window_title_fallback()
                 with _smtc_lock:
+                    # [v2.6.8] 沿用上次已知播放状态：暂停时 SMTC 会话若短暂丢失，
+                    # 不能硬写 PLAYING，否则唱片会继续转、进度会重新累加
+                    prev_status = SMTC_STATE.get("status", "")
                     SMTC_STATE["title"] = wt or ""
                     SMTC_STATE["artist"] = wa or ""
                     SMTC_STATE["album"] = ""
-                    SMTC_STATE["status"] = "PLAYING" if wt else ""
+                    SMTC_STATE["status"] = (prev_status or "PLAYING") if wt else ""
                     SMTC_STATE["cover"] = None
                     SMTC_STATE["position"] = 0.0
                     SMTC_STATE["duration"] = 0.0
@@ -688,6 +693,35 @@ def _effective_position(title, status, smtc_pos, duration):
     stable = _stable_title(title) or title
     dur = float(duration or 0.0)
     with _player_lock:
+        # [v2.6.8 关键修复] 暂停时冻结进度：
+        # 网易云暂停后 SMTC 的 timeline position 常归 0，标题也可能抖动/在
+        # SMTC 与窗口标题兜底之间切换。旧逻辑把“标题变化 + position=0”当换歌，
+        # 直接把进度重置为 0，歌词就回到第一行了。
+        # 暂停期间直接返回冻结值，不做换歌重置；恢复播放时从冻结值继续。
+        if not playing:
+            if not PLAYER_STATE.get("paused"):
+                PLAYER_STATE["paused"] = True
+                sp0 = float(smtc_pos or 0.0)
+                if sp0 > 0.0:
+                    frozen = sp0
+                else:
+                    frozen = float(PLAYER_STATE.get("pos_base", 0.0))
+                    bt = float(PLAYER_STATE.get("pos_base_t", now))
+                    if frozen > 0.0 and now > bt:
+                        frozen += (now - bt)  # 补上暂停前最后一段播放时间
+                PLAYER_STATE["paused_pos"] = max(0.0, frozen)
+                print("[进度] 已暂停，冻结在 %.1fs" % PLAYER_STATE["paused_pos"])
+            return float(PLAYER_STATE.get("paused_pos", 0.0))
+        if PLAYER_STATE.get("paused"):
+            PLAYER_STATE["paused"] = False
+            sp0 = float(smtc_pos or 0.0)
+            base = sp0 if sp0 > 0.0 else float(PLAYER_STATE.get("paused_pos", 0.0))
+            PLAYER_STATE["pos_base"] = base
+            PLAYER_STATE["pos_base_t"] = now
+            PLAYER_STATE["pos_wrapped"] = False
+            print("[进度] 恢复播放，从 %.1fs 继续" % base)
+            # 继续下面的换歌/回绕/校准逻辑；pos_title 未动，真换歌仍会归零
+
         # 换歌（归一化标题）：进度归零，重新起算
         if stable != PLAYER_STATE.get("pos_title"):
             PLAYER_STATE["pos_title"] = stable
@@ -3600,7 +3634,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.7")#设置标题
+    root.title("USB屏幕助手 v2.6.8")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
     win_h = Show_H + 300
@@ -3991,7 +4025,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.7 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.8 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4245,16 +4279,17 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.7 (2026-12-19) · 自定义背景版 <<<")
+print("  >>> 程序版本 v2.6.8 (2026-12-19) · 暂停进度冻结版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
+print("  >>> v2.6.8: 暂停进度冻结(歌词不回开头) + 暂停时唱片停转 + 窗口兜底沿用状态 <<<")
 print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯色) + 实时预览 + 图片暗化 <<<")
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.7, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.8, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
