@@ -1919,17 +1919,27 @@ def Writet_Photo_Path4():#写入文件
         # 若用户选的是不带帧号的名字(如 A.jpg 或 A0 之前无数字)，Path_use 保持不变
         Img_data_use=bytearray()
         _found=0
+        # [v2.6.4 关键修复] 缺帧不再 continue 跳过，而是填充"黑色占位帧"：
+        #   1) 保证 36 帧槽位全部被写入，擦除/写入覆盖完整 3600 页，
+        #      否则只写 29 帧时后 7 帧残留旧动图，播放时混入旧画面；
+        #   2) 缺中间帧时后续帧不会前移错位（每帧固定占 160*80*2=25600B=100页）。
+        _blank_frame = bytes(160 * 80 * 2)   # RGB565 全 0 = 黑屏
+        _missed = []
         u_time=time.time()
         for i in range(0,36):#依次转换36张图片
             _fp=Path_use+str(i)+_ext
-            if not os.path.exists(_fp):  # [修复]缺图跳过并提示
-                Text1.insert(END,'警告:缺少 '+str(i)+' 号帧,已跳过\n')
+            if not os.path.exists(_fp):  # 缺图：填黑帧占位，覆盖该帧槽位的旧数据
+                Text1.insert(END,'警告:缺少 '+str(i)+' 号帧,该帧填黑(覆盖旧帧)\n')
+                Img_data_use.extend(_blank_frame)
+                _missed.append(i)
                 continue
             _found+=1
             try:
                 im1=Image.open(_fp)
             except Exception as _e:
-                Text1.insert(END,'警告:帧 '+str(i)+' 读取失败,已跳过\n')
+                Text1.insert(END,'警告:帧 '+str(i)+' 读取失败,该帧填黑(覆盖旧帧)\n')
+                Img_data_use.extend(_blank_frame)
+                _missed.append(i)
                 continue
             if im1.width>=(im1.height*2):#图片长宽比例超过2:1
                 im2=im1.resize((int(80*im1.width/im1.height),80))
@@ -1955,7 +1965,9 @@ def Writet_Photo_Path4():#写入文件
             return
         Text1.insert(END,'转换完成,耗时'+str(u_time)+'ms,共'+str(_found)+'帧\n')#在文本框开始位置插入“内容一”
         if _found<36:
-            Text1.insert(END,'注意:不足36帧,播放时缺帧处会停顿;请补齐A0~A35\n')
+            # [v2.6.4] 缺帧已填黑覆盖旧数据，不再残留旧动图
+            Text1.insert(END,'注意:缺 '+str(len(_missed))+' 帧,已填黑覆盖(不再残留旧动图);这些帧会显示黑屏,补齐A0~A35即可\n')
+        Text1.insert(END,'将擦除并写满完整3600页(36帧),旧动图会被清除\n')
         Text1.insert(END,'烧录完成后如仍是旧动图,请拔插USB重新上电一次\n')
         write_path4=1
         
@@ -2400,7 +2412,9 @@ def Write_Flash_Photo_fast(Page_add,Photo_name):#往Flash里面写入Bin格式�
     
     
     
-def Write_Flash_hex_fast(Page_add,img_use):#往Flash里面写入hex数据
+def Write_Flash_hex_fast(Page_add,img_use,force_pages=0):#往Flash里面写入hex数据
+    # [v2.6.4] force_pages>0 时强制擦除指定页数（动图区用 3600 页），
+    # 保证整个动图区旧数据被清空，避免只写部分帧时残留旧动图。
     Fsize=len(img_use)
     Text1.insert(END,'大小'+str(Fsize)+'B,烧录中...\n')#在文本框开始位置插入“内容一”
     # [v2.1 新增] 烧录进度提示(19200波特率较慢,900KB约十几分钟属正常)
@@ -2410,10 +2424,10 @@ def Write_Flash_hex_fast(Page_add,img_use):#往Flash里面写入hex数据
         _total_pages, _est, max(1,_est//60)))
     u_time=time.time()
     #进行擦除
-    if(Fsize%256 !=0):
-        Erase_Flash_page(Page_add,Fsize//256+1)#清空指定区域的内存
-    else:
-        Erase_Flash_page(Page_add,Fsize//256)#清空指定区域的内存
+    _erase_n = force_pages if force_pages>0 else (Fsize//256+(1 if Fsize%256 else 0))
+    if force_pages>0:
+        print('[烧录] 强制擦除 %d 页(清空整块动图区,防止旧帧残留)...' % force_pages)
+    Erase_Flash_page(Page_add,_erase_n)#清空指定区域的内存
     print('[烧录] 擦除完成,开始写入数据...')
     for i in range(0,Fsize//256):#每次写入一个Page
         Fdata=img_use[:256]#取前256字节
@@ -3264,7 +3278,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.3")#设置标题
+    root.title("USB屏幕助手 v2.6.4")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
     win_h = Show_H + 300
@@ -3543,7 +3557,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.3 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.4 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -3736,7 +3750,8 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
         State_change=1
     
     if(write_path4==1):
-        Write_Flash_hex_fast(0,Img_data_use)
+        # [v2.6.4] 强制擦除整块动图区 3600 页，确保旧动图帧被彻底清除
+        Write_Flash_hex_fast(0,Img_data_use,force_pages=3600)
         write_path4=0
         # [v2.2 修复] 动图烧录后自动切回动图页并强制从第0帧重放。
         machine_model=0
@@ -3796,15 +3811,15 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.3 (2026-12-19) · 播放状态/歌词命中修复版 <<<")
+print("  >>> 程序版本 v2.6.4 (2026-12-19) · 动图残留清除版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
-print("  >>> v2.6.3: 修复状态判断(新版winsdk数字4=播放) / 歌词标题归一化(长标题也能命中) / 转速加快 / 封面再放大 <<<")
+print("  >>> v2.6.4: 动图缺帧填黑覆盖 + 强制擦满3600页, 清除旧动图残留(只写29帧也不会混旧画面) <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.3, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.4, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
