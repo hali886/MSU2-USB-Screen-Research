@@ -1925,6 +1925,7 @@ def Writet_Photo_Path4():#写入文件
         #   2) 缺中间帧时后续帧不会前移错位（每帧固定占 160*80*2=25600B=100页）。
         _blank_frame = bytes(160 * 80 * 2)   # RGB565 全 0 = 黑屏
         _missed = []
+        _sizes = set()   # [v2.6.5] 收集各帧原始分辨率，用于提示"已统一尺寸"
         u_time=time.time()
         for i in range(0,36):#依次转换36张图片
             _fp=Path_use+str(i)+_ext
@@ -1934,6 +1935,7 @@ def Writet_Photo_Path4():#写入文件
                 _missed.append(i)
                 continue
             _found+=1
+            _frame_start = len(Img_data_use)  # [v2.6.5] 本帧数据起点，异常时精确回滚
             try:
                 im1=Image.open(_fp)
             except Exception as _e:
@@ -1941,22 +1943,34 @@ def Writet_Photo_Path4():#写入文件
                 Img_data_use.extend(_blank_frame)
                 _missed.append(i)
                 continue
-            if im1.width>=(im1.height*2):#图片长宽比例超过2:1
-                im2=im1.resize((int(80*im1.width/im1.height),80))
-                Img_m=int(im2.width/2)
-                box=((Img_m-80,0,Img_m+80,80))#定义需要裁剪的空间
-                im2=im2.crop(box)
-            else:
-                im2=im1.resize((160,int(160*im1.height/im1.width)))
-                Img_m=int(im2.height/2)
-                box=((0,Img_m-40,160,Img_m+40))#定义需要裁剪的空间
-                im2=im2.crop(box)
-            im2=im2.convert('RGB')#转换为RGB格式
-            for y in range(0,80):#逐字解析编码
-                for x in range(0,160):#逐字解析编码
-                    r,g,b=im2.getpixel((x,y))
-                    Img_data_use.append(((r>>3)<<3)|(g>>5))
-                    Img_data_use.append((((g%32)>>2)<<5)|(b>>3))
+            # [v2.6.5 关键修复] 无条件归一化到精确 160×80：
+            #   旧版按宽高比分两种裁剪，int() 取整后裁出的尺寸偶尔不是 160×80，
+            #   getpixel 越界/数据对不上 -> 转换炸、写入越过动图区溢出。
+            #   现在统一：等比缩放覆盖 160×80 后中心裁剪，尺寸恒定、不变形、不溢出。
+            try:
+                im1 = im1.convert('RGB')
+                _sizes.add((im1.width, im1.height))
+                iw, ih = im1.width, im1.height
+                # 等比缩放到"至少覆盖"160×80（取较大缩放比），再中心裁剪
+                scale = max(160.0 / iw, 80.0 / ih)
+                nw, nh = max(160, int(iw * scale + 0.5)), max(80, int(ih * scale + 0.5))
+                im2 = im1.resize((nw, nh), Image.LANCZOS if hasattr(Image, 'LANCZOS') else Image.BICUBIC)
+                left, top = (nw - 160) // 2, (nh - 80) // 2
+                im2 = im2.crop((left, top, left + 160, top + 80))  # 精确 160×80
+                for y in range(0, 80):#逐字解析编码
+                    for x in range(0, 160):#逐字解析编码
+                        r,g,b=im2.getpixel((x,y))
+                        Img_data_use.append(((r>>3)<<3)|(g>>5))
+                        Img_data_use.append((((g%32)>>2)<<5)|(b>>3))
+            except Exception as _e:
+                # [v2.6.5] 单帧缩放/编码异常：回滚本帧已写入的字节，填黑帧占位，
+                # 绝不让数据尺寸漂移导致写入越过动图区溢出。
+                if len(Img_data_use) > _frame_start:
+                    del Img_data_use[_frame_start:]
+                Text1.insert(END,'警告:帧 '+str(i)+' 缩放失败('+str(_e)+'),该帧填黑\n')
+                Img_data_use.extend(_blank_frame)
+                _missed.append(i)
+                continue
         u_time=time.time()-u_time
         u_time=int(u_time*1000)
         if _found==0:
@@ -1964,10 +1978,24 @@ def Writet_Photo_Path4():#写入文件
             Text1.insert(END,'请选择序列的第0帧,例如 A0.jpg,且36张图片(A0~A35)必须在同一文件夹\n')
             return
         Text1.insert(END,'转换完成,耗时'+str(u_time)+'ms,共'+str(_found)+'帧\n')#在文本框开始位置插入“内容一”
+        # [v2.6.5] 若各帧分辨率不一致，明确提示已自动统一（这正是以前"分辨率差一点就炸"的场景）
+        if len(_sizes)>1:
+            _sl=sorted(_sizes)
+            Text1.insert(END,'提示:检测到 '+str(len(_sl))+' 种分辨率(如 '+str(_sl[0][0])+'x'+str(_sl[0][1])+
+                         '),已全部统一为160x80;建议裁成统一尺寸以免画面被拉伸\n')
+        # [v2.6.5 硬校验] 动图区容量固定 36帧×25600B=921600B=3600页。
+        # 数据必须精确等于这个值，多一个字节都不烧——防止写入越过动图区溢出、覆盖其他页。
+        _expect=36*160*80*2
+        _actual=len(Img_data_use)
+        if _actual!=_expect:
+            Text1.insert(END,'错误:数据量异常 '+str(_actual)+'B(应为'+str(_expect)+'B),已取消烧录!\n')
+            Text1.insert(END,'请检查帧文件是否完整(A0~A35),且单帧能被正常读取\n')
+            Img_data_use=bytearray()
+            return
         if _found<36:
             # [v2.6.4] 缺帧已填黑覆盖旧数据，不再残留旧动图
             Text1.insert(END,'注意:缺 '+str(len(_missed))+' 帧,已填黑覆盖(不再残留旧动图);这些帧会显示黑屏,补齐A0~A35即可\n')
-        Text1.insert(END,'将擦除并写满完整3600页(36帧),旧动图会被清除\n')
+        Text1.insert(END,'数据校验通过:921600B=3600页,将擦除并写满完整动图区,旧动图会被清除\n')
         Text1.insert(END,'烧录完成后如仍是旧动图,请拔插USB重新上电一次\n')
         write_path4=1
         
@@ -3278,7 +3306,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.4")#设置标题
+    root.title("USB屏幕助手 v2.6.5")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
     win_h = Show_H + 300
@@ -3557,7 +3585,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.4 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.5 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -3811,15 +3839,15 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.4 (2026-12-19) · 动图残留清除版 <<<")
+print("  >>> 程序版本 v2.6.5 (2026-12-19) · 动图分辨率归一化+防溢出版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
-print("  >>> v2.6.4: 动图缺帧填黑覆盖 + 强制擦满3600页, 清除旧动图残留(只写29帧也不会混旧画面) <<<")
+print("  >>> v2.6.5: 动图帧强制归一160x80(任意分辨率不炸) + 921600B硬校验防溢出 + 分辨率差异提示 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.4, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.5, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
