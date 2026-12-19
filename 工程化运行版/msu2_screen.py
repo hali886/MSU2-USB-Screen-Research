@@ -17,6 +17,7 @@ from datetime import datetime#用于获取当前时间
 import tkinter as tk
 from tkinter import *#引入UI库
 import tkinter.filedialog#用于获取文件路径
+import tkinter.colorchooser  # [v2.6.6] 歌词颜色选择
 from PIL import Image#引入PIL库进行图像处理
 import sys#用于关闭程序
 
@@ -97,6 +98,8 @@ PLAYER_STATE = {
     "pos_title": "",       # 当前进度对应的曲名（换歌重置）
     "pos_base": 0.0,       # 进度基准秒
     "pos_base_t": 0.0,     # 设定基准的时刻
+    "pos_wrapped": False,  # [v2.6.6] 本轮是否已检测过循环回绕（防重复重置）
+    "lyric_color": (255, 235, 120),  # [v2.6.6] 歌词高亮色 RGB（设置页可选）
 }
 _player_lock = threading.Lock()
 LYRIC_OFFSET = [0.0]               # 当前生效的歌词时间偏移（秒，+ 表示歌词延后）
@@ -679,19 +682,44 @@ def _effective_position(title, status, smtc_pos, duration):
     now = time.time()
     playing = _is_playing(status)
     stable = _stable_title(title) or title
+    dur = float(duration or 0.0)
     with _player_lock:
         # 换歌（归一化标题）：进度归零，重新起算
         if stable != PLAYER_STATE.get("pos_title"):
             PLAYER_STATE["pos_title"] = stable
             PLAYER_STATE["pos_base"] = float(smtc_pos or 0.0)
             PLAYER_STATE["pos_base_t"] = now
+            PLAYER_STATE["pos_wrapped"] = False
             return PLAYER_STATE["pos_base"]
 
         sp = float(smtc_pos or 0.0)
         base = float(PLAYER_STATE.get("pos_base", 0.0))
         bt = float(PLAYER_STATE.get("pos_base_t", now))
-        # SMTC 给了真实进度且与本地估算偏差较大（>1.5s，含拖动进度条），以 SMTC 为准
         local_est = base + (now - bt) if playing else base
+        wrapped = bool(PLAYER_STATE.get("pos_wrapped", False))
+
+        # [v2.6.6 关键修复] 单曲循环回绕检测：
+        #   循环时 SMTC 的 position 会从末尾(如 200s)瞬间掉回 0，本地估算还停在末尾。
+        #   检测到"真实进度突然远小于估算值"(回绕) 或 "本地估算已超过总时长"(本地模式循环)，
+        #   就把进度重置到开头，歌词从第一行重新滚动。加 dur*0.6 阈值避免把正常拖动误判为循环。
+        if dur > 0 and playing and not wrapped:
+            if sp >= 0.0 and local_est > dur * 0.6 and sp < local_est - dur * 0.3:
+                # 情况A：网易云给了真实进度，循环回开头（大进度 -> 小进度）
+                base, bt = sp, now
+                PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = base, bt
+                PLAYER_STATE["pos_wrapped"] = True
+                return sp
+            if sp <= 0.0 and local_est >= dur:
+                # 情况B：网易云一直不给进度，本地累加超过总时长 -> 循环回开头
+                base, bt = 0.0, now
+                PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = base, bt
+                PLAYER_STATE["pos_wrapped"] = True
+                return 0.0
+        # 回绕后音乐重新播放一小段(position 回升)就解除标记，允许下一轮再检测
+        if wrapped and sp > 0.0 and sp < dur * 0.3:
+            PLAYER_STATE["pos_wrapped"] = False
+
+        # SMTC 给了真实进度且与本地估算偏差较大（>1.5s，含拖动进度条），以 SMTC 为准
         if sp > 0.0 and abs(sp - local_est) > 1.5:
             base, bt = sp, now
             PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = base, bt
@@ -1010,42 +1038,92 @@ def _theme_rgb():
     return theme
 
 
+def _lyric_rgb():
+    """[v2.6.6] 当前歌词高亮色（设置页可选，持久化）。"""
+    try:
+        return PLAYER_STATE.get("lyric_color", (255, 235, 120))
+    except Exception:
+        return (255, 235, 120)
+
+
+def _gradient_bg(theme, w=160, h=80, strength=0.30):
+    """[v2.6.6] 主题色渐变背景：顶部混入主题色，向下渐暗到近黑，整体保留暗色调保证文字可读。"""
+    bg = Image.new("RGB", (w, h), (8, 8, 14))
+    px = bg.load()
+    tr, tg, tb = theme
+    for y in range(h):
+        # 顶部亮、底部暗；t 从 1 到 0
+        t = 1.0 - (y / float(max(1, h - 1)))
+        t = t * t * strength
+        r = int(8 + tr * t)
+        g = int(8 + tg * t)
+        b = int(14 + tb * t)
+        for x in range(w):
+            px[x, y] = (r, g, b)
+    return bg
+
+
+def _new_bg(theme):
+    """[v2.6.6] 统一的背景创建入口：开渐变用渐变，否则用原来的深色纯色。"""
+    if SETTINGS.get("music_gradient_bg", True):
+        return _gradient_bg(theme)
+    return Image.new("RGB", (160, 80), (12, 12, 20))
+
+
 def _draw_vinyl(im, draw, snap, angle, playing, cx, cy, R, theme):
-    """绘制一张黑胶唱片：同心纹路 + 主题色中心标签 + 旋转封面 + 唱臂。"""
-    # 外圈
-    draw.ellipse([cx - R, cy - R, cx + R, cy + R], fill=(8, 8, 12), outline=theme, width=1)
-    # 同心纹路
-    for rr in range(R - 4, 13, -4):
-        shade = 26 + ((R - rr) % 3) * 4
-        draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=(shade, shade, shade + 4), width=1)
-    # 中心标签 + 封面 —— [v2.6.3] 再放大封面、收窄黑胶纹路环：封面更大、黑胶部分更小
+    """[v2.6.6] 美化黑胶：金属外环 + 细密纹路 + 高光 + 主题色标签 + 旋转封面 + 仿网易云唱臂。"""
+    # 外层金属圈（先画大一圈的暗边，再画盘体，制造立体感）
+    draw.ellipse([cx - R - 1, cy - R - 1, cx + R + 1, cy + R + 1], fill=(45, 45, 52))
+    draw.ellipse([cx - R, cy - R, cx + R, cy + R], fill=(10, 10, 14), outline=(70, 70, 78), width=1)
+    # 细密同心纹路（2px 间距，明暗交替，更像真唱片）
+    rr = R - 3
+    while rr > int(R * 0.45):
+        shade = 22 + ((R - rr) % 4) * 5
+        draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=(shade, shade, shade + 3))
+        rr -= 2
+    # 高光：左上一道弧形反光（用几条半透明灰线模拟）
+    for k in range(3):
+        hr = R - 4 - k * 2
+        draw.arc([cx - hr, cy - hr, cx + hr, cy + hr], 200, 250, fill=(70, 70, 82))
+    # 中心标签 + 封面（封面占比大、黑胶环窄）
     LR = max(15, int(R * 0.60))
     draw.ellipse([cx - LR, cy - LR, cx + LR, cy + LR], fill=theme, outline=(255, 255, 255), width=1)
-    # 旋转封面（圆形裁剪，随唱片转动；暂停时 angle 不变即为停止）
     cover = snap.get("cover")
     cs = max(26, int(LR * 1.95))
     if cover is not None:
         try:
             c = cover.copy().convert("RGBA").resize((cs, cs))
-            # 让封面随唱片旋转（expand=False 保持尺寸）
-            c = c.rotate(-angle, resample=Image.BICUBIC)
+            c = c.rotate(-angle, resample=Image.BICUBIC)  # 随唱片转，暂停时 angle 不变即停止
             mask = Image.new("L", (cs, cs), 0)
             if _ImageDraw:
                 _ImageDraw.Draw(mask).ellipse([0, 0, cs - 1, cs - 1], fill=255)
             im.paste(c.convert("RGB"), (cx - cs // 2, cy - cs // 2), mask)
         except Exception:
             pass
+    else:
+        # 无封面时，中心标签画几条主题色纹路点缀
+        for rr2 in range(6, LR - 3, 4):
+            draw.ellipse([cx - rr2, cy - rr2, cx + rr2, cy + rr2], outline=tuple(min(255, c + 30) for c in theme))
     # 中心孔
     draw.ellipse([cx - 2, cy - 2, cx + 2, cy + 2], fill=(12, 12, 20))
-    # 唱臂（静止，不随唱片转）
-    ax, ay = cx + R - 2, cy - R + 2
-    draw.line([(ax + 12, ay - 8), (cx + int(R * 0.45), cy - int(R * 0.55))], fill=(150, 150, 160), width=2)
-    draw.ellipse([ax + 8, ay - 12, ax + 16, ay - 4], fill=(180, 180, 190))
+    # 唱臂（静止，不随唱片转）：从右上角伸出，弯下来搭在唱片上，带唱头和支点
+    pivot_x, pivot_y = cx + R - 3, cy - R + 4
+    head_x, head_y = cx + int(R * 0.30), cy - int(R * 0.28)
+    mid_x, mid_y = cx + int(R * 0.72), cy - int(R * 0.82)
+    # 支点底座
+    draw.ellipse([pivot_x - 4, pivot_y - 4, pivot_x + 4, pivot_y + 4], fill=(200, 200, 210), outline=(120, 120, 130))
+    # 唱臂主体（两段折线，白色带阴影）
+    draw.line([(pivot_x, pivot_y), (mid_x, mid_y)], fill=(90, 90, 100), width=4)
+    draw.line([(mid_x, mid_y), (head_x, head_y)], fill=(90, 90, 100), width=4)
+    draw.line([(pivot_x, pivot_y), (mid_x, mid_y)], fill=(225, 225, 235), width=2)
+    draw.line([(mid_x, mid_y), (head_x, head_y)], fill=(225, 225, 235), width=2)
+    # 唱头（落在纹路上的小方块）
+    draw.ellipse([head_x - 3, head_y - 3, head_x + 3, head_y + 3], fill=(235, 235, 245), outline=(120, 120, 130))
 
 
 def _page_vinyl(snap, angle, playing, theme):
     """子页0：大黑胶居中 + 底部歌名/歌手 + 播放指示。无歌词。"""
-    im = Image.new("RGB", (160, 80), (10, 10, 16))
+    im = _new_bg(theme)  # [v2.6.6] 主题色渐变背景
     draw = _ImageDraw.Draw(im) if _ImageDraw else None
     _draw_vinyl(im, draw, snap, angle, playing, 80, 38, 36, theme)
     title = snap.get("title") or ""
@@ -1065,7 +1143,7 @@ def _page_vinyl(snap, angle, playing, theme):
 
 def _page_player(snap, angle, playing, theme):
     """子页1：仿网易云截图——左黑胶 + 右侧歌名/歌手/歌词 + 底部进度条。"""
-    im = Image.new("RGB", (160, 80), (12, 12, 20))
+    im = _new_bg(theme)  # [v2.6.6] 主题色渐变背景
     draw = _ImageDraw.Draw(im) if _ImageDraw else None
     title = snap.get("title") or ""
     artist = snap.get("artist") or ""
@@ -1093,7 +1171,7 @@ def _page_player(snap, angle, playing, theme):
         # 三行歌词：行距压紧，避免中文大字体挤到状态行
         if lp:
             draw.text((x0, 27), _fit_text(draw, lp, f_small, avail, 9), font=f_small, fill=(105, 105, 118))
-        draw.text((x0, 37), _fit_text(draw, lc, f_lyric, avail, 8), font=f_lyric, fill=(255, 235, 120))
+        draw.text((x0, 37), _fit_text(draw, lc, f_lyric, avail, 8), font=f_lyric, fill=_lyric_rgb())
         if ln:
             draw.text((x0, 49), _fit_text(draw, ln, f_small, avail, 9), font=f_small, fill=(105, 105, 118))
         # 状态 + 时间合并成一行（y=61），进度条移到最底（y=72）
@@ -1112,7 +1190,7 @@ def _page_player(snap, angle, playing, theme):
 
 def _page_lyric(snap, playing, theme):
     """子页2：顶部歌名歌手 + 中间大歌词滚动（当前行高亮），无黑胶。"""
-    im = Image.new("RGB", (160, 80), (14, 14, 22))
+    im = _new_bg(theme)  # [v2.6.6] 主题色渐变背景
     draw = _ImageDraw.Draw(im) if _ImageDraw else None
     title = snap.get("title") or ""
     artist = snap.get("artist") or ""
@@ -1134,7 +1212,7 @@ def _page_lyric(snap, playing, theme):
         draw.text((6, 22), _fit_text(draw, lp, f_p, 148, 14), font=f_p, fill=(95, 95, 108))
         cw = draw.textbbox((0, 0), lc, font=f_c)[2] if f_c else len(lc) * 8
         draw.text(((160 - min(cw, 148)) // 2, 37), _fit_text(draw, lc, f_c, 148, 11),
-                  font=f_c, fill=(255, 235, 120))
+                  font=f_c, fill=_lyric_rgb())
         draw.text((6, 60), _fit_text(draw, ln, f_p, 148, 14), font=f_p, fill=(95, 95, 108))
     else:
         draw.text((30, 40), "♪ 暂无歌词 ♪", font=f_p, fill=(120, 120, 135))
@@ -1206,7 +1284,7 @@ def _render_music_image(snap):
             old = _render_page(anim_from)
             shift = int(160 * p)
             # 旧页左移滑出，新页从右滑入，当前页淡入
-            canvas = Image.new("RGB", (160, 80), (10, 10, 16))
+            canvas = _new_bg(theme)  # [v2.6.6] 动画底色也用渐变，切页不闪纯色
             canvas.paste(old, (-shift, 0))
             canvas.paste(cur, (160 - shift, 0))
             if prog > 0.5:
@@ -1289,6 +1367,9 @@ DEFAULT_SETTINGS = {
     "music_cycle_sec": 8.0,
     "music_page": 1,
     "lyric_offsets": {},     # "歌名|歌手" -> 秒
+    # [v2.6.6] 音乐页外观：歌词高亮色(#RRGGBB)、背景渐变开关
+    "lyric_color": "#FFEB78",        # 默认暖黄，和之前的 (255,235,120) 一致
+    "music_gradient_bg": True,       # 主题色渐变背景
 }
 
 
@@ -1344,6 +1425,19 @@ def _sync_player_from_settings():
                 LYRIC_OFFSETS[k] = float(v)
             except Exception:
                 pass
+    # [v2.6.6] 歌词高亮色：#RRGGBB -> RGB
+    PLAYER_STATE["lyric_color"] = _hex_to_rgb(SETTINGS.get("lyric_color", "#FFEB78"), (255, 235, 120))
+
+
+def _hex_to_rgb(s, default=(255, 235, 120)):
+    """#RRGGBB 字符串 -> (r,g,b)，非法返回 default。"""
+    try:
+        s = str(s).lstrip("#")
+        if len(s) != 6:
+            return default
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except Exception:
+        return default
 
 
 def _save_player_to_settings():
@@ -1444,6 +1538,27 @@ def lyric_offset_reset():
     LYRIC_OFFSETS.pop(key, None)
     _save_player_to_settings()
     print("[歌词校准] 当前歌曲偏移已重置为 0")
+
+
+def music_set_lyric_color(hex_color):
+    """[v2.6.6] 设置歌词高亮色（#RRGGBB），立即生效并持久化。"""
+    rgb = _hex_to_rgb(hex_color, None)
+    if rgb is None:
+        return
+    SETTINGS["lyric_color"] = "#%02X%02X%02X" % rgb
+    with _player_lock:
+        PLAYER_STATE["lyric_color"] = rgb
+    save_settings()
+    print("[音乐页] 歌词颜色已设为 #%02X%02X%02X" % rgb)
+
+
+def music_toggle_gradient():
+    """[v2.6.6] 切换主题色渐变背景，返回当前是否开启。"""
+    val = not bool(SETTINGS.get("music_gradient_bg", True))
+    SETTINGS["music_gradient_bg"] = val
+    save_settings()
+    print("[音乐页] 渐变背景:", "开启" if val else "关闭")
+    return val
 
 
 def music_open_cache_dir():
@@ -3306,7 +3421,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.5")#设置标题
+    root.title("USB屏幕助手 v2.6.6")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
     win_h = Show_H + 300
@@ -3574,6 +3689,33 @@ def UI_Page():#进行图像界面显示
     tk.Button(row3, text="重置", width=6,
               command=lyric_offset_reset).pack(side="left", padx=3)
 
+    # [v2.6.6] 外观：歌词颜色 + 渐变背景
+    row_look = tk.Frame(mbox); row_look.pack(anchor="w", padx=8, pady=2)
+    tk.Label(row_look, text="歌词颜色:", font=("Microsoft YaHei", 9)).pack(side="left")
+
+    def _pick_lyric_color():
+        try:
+            cur = "#%02X%02X%02X" % PLAYER_STATE.get("lyric_color", (255, 235, 120))
+            chosen = tk.colorchooser.askcolor(color=cur, title="选择歌词高亮色")
+            if chosen and chosen[1]:
+                music_set_lyric_color(chosen[1])
+                _lc_swatch.config(bg=chosen[1])
+        except Exception:
+            pass
+
+    _lc_btn = tk.Button(row_look, text="选择颜色", width=10, command=_pick_lyric_color)
+    _lc_btn.pack(side="left", padx=3)
+    _lc_swatch = tk.Label(row_look, text="    ", width=3,
+                          bg="#%02X%02X%02X" % PLAYER_STATE.get("lyric_color", (255, 235, 120)))
+    _lc_swatch.pack(side="left", padx=2)
+    _grad_var = tk.IntVar(value=1 if SETTINGS.get("music_gradient_bg", True) else 0)
+
+    def _on_grad():
+        music_toggle_gradient()
+
+    tk.Checkbutton(row_look, text="主题色渐变背景", variable=_grad_var,
+                   command=_on_grad, anchor="w").pack(side="left", padx=(10, 0))
+
     row4 = tk.Frame(mbox); row4.pack(anchor="w", padx=8, pady=(2, 6))
     tk.Label(row4, text="歌词/封面优先用本地缓存，缺了自动从官方接口下载并缓存。",
              font=("Microsoft YaHei", 8), fg="gray").pack(side="left")
@@ -3585,7 +3727,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.5 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.6 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -3839,15 +3981,15 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.5 (2026-12-19) · 动图分辨率归一化+防溢出版 <<<")
+print("  >>> 程序版本 v2.6.6 (2026-12-20) · 循环歌词+美化版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
-print("  >>> v2.6.5: 动图帧强制归一160x80(任意分辨率不炸) + 921600B硬校验防溢出 + 分辨率差异提示 <<<")
+print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选(设置页) + 唱片美化(唱臂/纹路/高光) <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.5, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.6, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
