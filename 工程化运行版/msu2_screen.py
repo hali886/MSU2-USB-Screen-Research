@@ -160,6 +160,55 @@ def _sattr(obj, name, default=""):
         return default
 
 
+def _is_playing(status):
+    """[v2.6.3] 兼容新老 winsdk 的播放状态判断。
+    新版 winsdk 的 playback_status 是数字枚举（GlobalSystemMediaTransportControls
+    SessionPlaybackStatus: Closed=0 Opened=1 Changing=2 Stopped=3 Playing=4 Paused=5），
+    str() 后是 '4'；老版返回枚举对象，str() 含 'Playing'。两种都要认。"""
+    s = str(status or "").strip()
+    if not s:
+        return False
+    if s == "4" or s.endswith(".Playing"):
+        return True
+    if "PLAYING" in s.upper() and "PAUSED" not in s.upper():
+        return True
+    return False
+
+
+def _status_label(status):
+    """把播放状态翻译成可读文字，便于诊断日志排查。"""
+    s = str(status or "").strip()
+    mp = {"0": "关闭", "1": "打开", "2": "切换中", "3": "停止", "4": "播放中", "5": "已暂停"}
+    if s in mp:
+        return mp[s]
+    return s.replace("GlobalSystemMediaTransportControlsSessionPlaybackStatus.", "") or "无"
+
+
+def _stable_title(title):
+    """[v2.6.3] 归一化 SMTC 标题，去掉易变的后缀，得到稳定歌名。
+    网易云标题常是「歌名 - 歌手 - 专辑」拼接且会逐步展开，直接当 key 会
+    因标题细微变化反复换歌、歌词命中失败。这里取主体用于匹配与换歌检测。"""
+    t = str(title or "").strip()
+    if not t:
+        return ""
+    for sep in (" - ", " – ", " — ", " / ", " ~ "):
+        if sep in t:
+            t = t.split(sep)[0].strip()
+            break
+    for op in ("（", "(", "【", "["):
+        i = t.find(op)
+        if i > 0:
+            t = t[:i].strip()
+    # 网易云常把副标题/歌手/版本用空格拼在主歌名后，取第一段作为稳定 key。
+    # 这样标题从「この世界を愛したい」展开成「...しみこわないライストライ」也不会误判换歌。
+    parts = t.split()
+    if len(parts) > 1 and len(parts[0]) >= 2:
+        t = parts[0].strip()
+    if len(t) > 24:
+        t = t[:24].strip()
+    return t
+
+
 def _smtc_stream_to_image(thumbref, verbose=True):
     """把 SMTC 的封面流引用转成 PIL Image。失败返回 None。
        [v2.6.2] 修复 read_bytes 在新版 winsdk 需 bytearray 输出缓冲的问题；
@@ -244,7 +293,7 @@ def _smtc_poll_loop():
                     pass
                 # 评分：正在播放 +3,有标题 +2,有歌手 +1,是 current +1
                 score = 0
-                if "PLAYING" in st.upper():
+                if _is_playing(st):
                     score += 3
                 if t:
                     score += 2
@@ -256,7 +305,8 @@ def _smtc_poll_loop():
                 except Exception:
                     pass
                 short_src = src.split("!")[-1][:28]
-                diag_lines.append("  - %s | %s | %s" % (short_src, st.replace("GlobalSystemMediaTransportControlsSessionPlaybackStatus.", ""), (t[:18] or "<无标题>")))
+                # [v2.6.3] 状态翻译成可读文字（新版 winsdk 返回数字4=播放中，原先显示成"4"难排查）
+                diag_lines.append("  - %s | %s | %s" % (short_src, _status_label(st), (_stable_title(t)[:18] or "<无标题>")))
                 if score > best_score:
                     best_score = score
                     best = (s, p)
@@ -524,8 +574,12 @@ def _decode_text(path):
 
 
 def _load_lyric_for(title, artist):
-    """按歌名/歌手查找并解析歌词，返回 [(sec,text),...] 或 []。结果缓存。"""
-    key = (_sanitize_filename(title).lower(), _sanitize_filename(artist).lower())
+    """按歌名/歌手查找并解析歌词，返回 [(sec,text),...] 或 []。结果缓存。
+    [v2.6.3] 用归一化标题做 key 与搜索变体：网易云标题会逐步展开
+    (「この世界を愛したい」→「... しみこわないライストライ - Cover Ver...」)，
+    原先把完整长标题当 key 导致缓存命中失败、显示"暂无歌词"。"""
+    stable = _stable_title(title)
+    key = (_sanitize_filename(stable or title).lower(), _sanitize_filename(artist).lower())
     if not title:
         return []
     with _lyric_lock:
@@ -536,11 +590,17 @@ def _load_lyric_for(title, artist):
     found_rows = []
     name_variants = set()
     t = _sanitize_filename(title)
+    st = _sanitize_filename(stable)
     a = _sanitize_filename(artist)
     name_variants.add(t)
+    if st and st != t:
+        name_variants.add(st)  # 归一化短标题（缓存文件常用这个名字）
     if a:
         name_variants.add(a + " - " + t)
         name_variants.add(t + " - " + a)
+        if st:
+            name_variants.add(a + " - " + st)
+            name_variants.add(st + " - " + a)
     dirs = _lyric_dirs()
     # 第一轮：用户放置的命名歌词文件（精确匹配，最可靠）
     for d in dirs[:2]:
@@ -557,6 +617,28 @@ def _load_lyric_for(title, artist):
                 break
         if found_rows:
             break
+    # 第1.5轮 [v2.6.3]：缓存目录里按"文件名包含归一化标题"模糊匹配，
+    # 兼容之前用长标题命名过的旧缓存文件（标题展开也能命中）
+    if not found_rows:
+        needle = stable.lower()
+        for d in dirs[:2]:
+            try:
+                if not os.path.isdir(d):
+                    continue
+                for fn in os.listdir(d):
+                    if not fn.lower().endswith((".lrc", ".txt")):
+                        continue
+                    if needle and needle in fn.lower():
+                        txt = _decode_text(os.path.join(d, fn))
+                        if txt:
+                            rows = _parse_lrc_text(txt)
+                            if rows:
+                                found_rows = rows
+                                break
+            except Exception:
+                pass
+            if found_rows:
+                break
     # 第二轮：网易云数字缓存目录，读最近的若干个文件，找内容含标题的
     if not found_rows:
         for d in dirs[2:]:
@@ -595,11 +677,12 @@ def _effective_position(title, status, smtc_pos, duration):
        - SMTC 不给(position<=0) 时本地按播放状态累加：播放走、暂停停、换歌归零。
        这样即使网易云不暴露 timeline，歌词也能随播放滚动，而不是永远停第一行。"""
     now = time.time()
-    playing = "PLAYING" in (status or "").upper()
+    playing = _is_playing(status)
+    stable = _stable_title(title) or title
     with _player_lock:
-        # 换歌：进度归零，重新起算
-        if title != PLAYER_STATE.get("pos_title"):
-            PLAYER_STATE["pos_title"] = title
+        # 换歌（归一化标题）：进度归零，重新起算
+        if stable != PLAYER_STATE.get("pos_title"):
+            PLAYER_STATE["pos_title"] = stable
             PLAYER_STATE["pos_base"] = float(smtc_pos or 0.0)
             PLAYER_STATE["pos_base_t"] = now
             return PLAYER_STATE["pos_base"]
@@ -727,7 +810,10 @@ def _api_fetch_async(title, artist):
     [v2.6.1] 去重改为带失败重试：成功才永久标记；失败30秒后可重试，避免一次性失败永不恢复。"""
     if not title:
         return
-    key = (_sanitize_filename(title).lower(), _sanitize_filename(artist).lower())
+    # [v2.6.3] 统一用归一化标题做 key/文件名/搜索词：
+    # 避免超长标题搜索命中差，也保证标题展开后仍能命中同一份缓存
+    stable = _stable_title(title) or title
+    key = (_sanitize_filename(stable).lower(), _sanitize_filename(artist).lower())
     with _api_lock:
         stamp = API_FETCHED.get(key)
         if stamp is True:
@@ -736,11 +822,11 @@ def _api_fetch_async(title, artist):
             return  # 失败后 30 秒冷却
         API_FETCHED[key] = time.time()  # 标记为进行中/最近尝试
     ld, cd = _cache_dirs()
-    nm = _sanitize_filename((artist + " - " + title) if artist else title)
+    nm = _sanitize_filename((artist + " - " + stable) if artist else stable)
 
     def _work():
         try:
-            sid = _net_search_id(title, artist)
+            sid = _net_search_id(stable, artist)
             if sid is None:
                 # 搜索失败：保留为时间戳（30秒后重试），不设 True
                 print("[API] 《%s》搜索失败,30秒后重试" % title)
@@ -787,13 +873,15 @@ def _api_fetch_async(title, artist):
 
 
 def _cover_from_cache(title, artist):
-    """从内存/ covers_cache 读取封面 PIL.Image，没有返回 None。"""
-    key = (_sanitize_filename(title).lower(), _sanitize_filename(artist).lower())
+    """从内存/ covers_cache 读取封面 PIL.Image，没有返回 None。
+    [v2.6.3] 用归一化标题做 key/文件名，与 _api_fetch_async 写入侧一致。"""
+    stable = _stable_title(title) or title
+    key = (_sanitize_filename(stable).lower(), _sanitize_filename(artist).lower())
     with _player_lock:
         if key in COVER_MEM:
             return COVER_MEM[key]
     _, cd = _cache_dirs()
-    nm = _sanitize_filename((artist + " - " + title) if artist else title)
+    nm = _sanitize_filename((artist + " - " + stable) if artist else stable)
     for ext in (".jpg", ".png", ".jpeg"):
         p = os.path.join(cd, nm + ext)
         if os.path.exists(p):
@@ -930,12 +1018,12 @@ def _draw_vinyl(im, draw, snap, angle, playing, cx, cy, R, theme):
     for rr in range(R - 4, 13, -4):
         shade = 26 + ((R - rr) % 3) * 4
         draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=(shade, shade, shade + 4), width=1)
-    # 中心标签（主题色）—— [v2.6.2] 放大中心标签与封面，让封面更清楚
-    LR = max(14, int(R * 0.50))
+    # 中心标签 + 封面 —— [v2.6.3] 再放大封面、收窄黑胶纹路环：封面更大、黑胶部分更小
+    LR = max(15, int(R * 0.60))
     draw.ellipse([cx - LR, cy - LR, cx + LR, cy + LR], fill=theme, outline=(255, 255, 255), width=1)
     # 旋转封面（圆形裁剪，随唱片转动；暂停时 angle 不变即为停止）
     cover = snap.get("cover")
-    cs = max(22, int(LR * 1.85))
+    cs = max(26, int(LR * 1.95))
     if cover is not None:
         try:
             c = cover.copy().convert("RGBA").resize((cs, cs))
@@ -1069,7 +1157,7 @@ def _img_to_rgb565(im):
 def _render_music_image(snap):
     """[v2.6] 三子页渲染总入口：旋转角度 + 切页动画 + 分发到具体页面。返回 RGB565 列表。"""
     status = snap.get("status") or ""
-    playing = "PLAYING" in status.upper()
+    playing = _is_playing(status)
     theme = _theme_rgb()
 
     # ---- 唱片旋转角度：播放时按时间累加，暂停时保持不变（唱片停止）----
@@ -1079,7 +1167,8 @@ def _render_music_image(snap):
     PLAYER_STATE["last_t"] = now
     with _player_lock:
         if playing and 0 < dt < 1.0:
-            PLAYER_STATE["spin"] = (PLAYER_STATE["spin"] + dt * 20.0) % 360.0  # 20°/s ≈ 18s 一圈
+            # [v2.6.3] 转速加快：20°/s → 42°/s（一圈约 8.5 秒），暂停时 angle 不变即停止
+            PLAYER_STATE["spin"] = (PLAYER_STATE["spin"] + dt * 42.0) % 360.0
         angle = PLAYER_STATE["spin"]
 
     # ---- 自动轮播：定时切到下一子页（手动切页会重置计时）----
@@ -1133,12 +1222,13 @@ def show_PC_Music():
     title = snap.get("title", "") or ""
     artist = snap.get("artist", "") or ""
 
-    # 换歌检测：重置歌词偏移读取 + 触发后台缓存下载（只在新歌第一次出现时）
-    if title != PLAYER_STATE.get("title"):
-        PLAYER_STATE["title"] = title
+    # 换歌检测 [v2.6.3]：用归一化标题判断，避免标题展开导致误判换歌/进度归零
+    stable_title = _stable_title(title) or title
+    if stable_title != PLAYER_STATE.get("title"):
+        PLAYER_STATE["title"] = stable_title
         PLAYER_STATE["win_start"] = time.time()
-        if title:
-            _api_fetch_async(title, artist)
+        if stable_title:
+            _api_fetch_async(stable_title, artist)
 
     # [v2.6.2] 估算真实进度：SMTC 有真实 position 就用，没有就本地累加（网易云常不给）
     eff_pos = _effective_position(title, snap.get("status", ""),
@@ -3174,7 +3264,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.2")#设置标题
+    root.title("USB屏幕助手 v2.6.3")#设置标题
     size_show=pyautogui.size()
     # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
     win_h = Show_H + 300
@@ -3453,7 +3543,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.2 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.3 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -3706,15 +3796,15 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.2 (2026-12-14) · 封面放大+歌词滚动+日志限流 <<<")
+print("  >>> 程序版本 v2.6.3 (2026-12-19) · 播放状态/歌词命中修复版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
-print("  >>> v2.6.2: 封面放大 / 歌词本地进度滚动(网易云无timeline也动) / SMTC封面日志限流(每歌最多3次) <<<")
+print("  >>> v2.6.3: 修复状态判断(新版winsdk数字4=播放) / 歌词标题归一化(长标题也能命中) / 转速加快 / 封面再放大 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.2, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.3, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
