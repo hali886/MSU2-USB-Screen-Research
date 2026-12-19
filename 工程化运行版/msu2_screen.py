@@ -736,10 +736,23 @@ def _lyric_ocr_poll_loop():
                 if best_text:
                     _ocr_log("识别到文字但未匹配歌词行: %s" % best_text[:24].replace("\n", " "))
                 continue
-            # 匹配成功：把进度校准到该歌词行时间
+            # [v2.8.2] 校准节流：同一行歌词不重复校准/刷屏。
+            # 原来每轮(约3秒)匹配成功就无条件刷新基准 + force 强制打印，
+            # 导致日志每3秒一条刷屏；桌面歌词一行停留数秒，同一行被反复识别，
+            # 且每次把进度基准拉回行首 → 推算进度反复回跳。
+            # 现在：识别到同一行(matched 未变)只刷新时间戳并保持推算进度连续，
+            #       不打日志；识别到新行才写行首锚点并打印(走10秒限流)。
+            now = time.monotonic()
             with _player_lock:
-                PLAYER_STATE["ocr_pos_base"] = float(matched)
-                PLAYER_STATE["ocr_pos_t"] = time.monotonic()
+                prev_base = float(PLAYER_STATE.get("ocr_pos_base", 0.0))
+                prev_t = float(PLAYER_STATE.get("ocr_pos_t", 0.0))
+                same_line = (abs(float(matched) - prev_base) < 0.5 and prev_t > 0.0)
+                if same_line:
+                    # 保持推算进度连续：以当前推算值作新基准，只刷新时间戳，避免回跳
+                    PLAYER_STATE["ocr_pos_base"] = prev_base + (now - prev_t)
+                else:
+                    PLAYER_STATE["ocr_pos_base"] = float(matched)
+                PLAYER_STATE["ocr_pos_t"] = now
                 PLAYER_STATE["ocr_title"] = _stable_title(title) or title
             with _ocr_lock:
                 OCR_STATE["last_text"] = best_text[:60]
@@ -748,8 +761,9 @@ def _lyric_ocr_poll_loop():
                 OCR_STATE["fail_reason"] = ""
                 OCR_STATE["diag"] = "已校准到 %d:%02d「%s」" % (
                     int(matched) // 60, int(matched) % 60, best_text[:18].replace("\n", " "))
-            _ocr_log("校准到 %d:%02d「%s」" % (int(matched) // 60, int(matched) % 60,
-                                            best_text[:18].replace("\n", " ")), force=True)
+            if not same_line:
+                _ocr_log("校准到 %d:%02d「%s」" % (int(matched) // 60, int(matched) % 60,
+                                                best_text[:18].replace("\n", " ")))
             time.sleep(max(0.5, float(SETTINGS.get("lyric_ocr_interval", 2.0))))
         except Exception as _e:
             _ocr_log("轮询异常(已忽略): %s" % _e)
@@ -4200,7 +4214,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.8.1")#设置标题
+    root.title("USB屏幕助手 v2.8.2")#设置标题
     size_show=pyautogui.size()
     # [v2.7.0] 音乐控制区拆到独立「音乐」标签页 + 各页可滚动，窗口恢复正常高度
     win_h = min(size_show.height - 60, Show_H + 260)
@@ -4657,7 +4671,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(set_body, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.8.1 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
+    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.8.2 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4911,12 +4925,13 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.8.1 (2026-12-19) · 修复缓存按钮被挤出可视区 <<<")
+print("  >>> 程序版本 v2.8.2 (2026-12-19) · OCR校准节流(同一行不重复刷屏) <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
 print("  >>> v2.8.0: 桌面歌词窗口OCR校准(读网易云当前歌词行对齐进度,消除计时误差) + 补SMTC采样滞后 + 单调时钟 <<<")
+print("  >>> v2.8.2: OCR校准节流(同一行歌词不重复写基准/不刷屏,只在换行时校准) + 推算进度连续防回跳 <<<")
 print("  >>> v2.8.1: 缓存按钮拆成两行(提示/按钮分行),修复「封面缓存文件夹」横向溢出看不到 + 按钮文字统一 <<<")
 print("  >>> v2.8.0: 新增「歌词缓存文件夹」按钮 + 设置页OCR开关 + 诊断显示OCR状态 <<<")
 print("  >>> v2.7.3: 暗化滑块独立一行(不再被挤扁) + 背景主题色加深 + 三行歌词像素级平滑滚动(慢慢划过,行首起步) <<<")
@@ -4929,7 +4944,7 @@ print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯�
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.8.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.8.2, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
