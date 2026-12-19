@@ -3634,10 +3634,11 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.8")#设置标题
+    root.title("USB屏幕助手 v2.6.9")#设置标题
     size_show=pyautogui.size()
-    # 标签页 + 底部页面选择按钮 + v2.6音乐控制区需要额外高度，窗口加高
-    win_h = Show_H + 300
+    # 标签页 + 底部页面选择按钮 + v2.6音乐控制区 + v2.6.9背景面板需要额外高度
+    # 取屏幕可用高度与内容高度的最小值，避免小屏上窗口超出显示器
+    win_h = min(size_show.height - 60, Show_H + 520)
     Show_X=int(size_show.width/2)-int(Show_W/2)
     Show_Y=int(size_show.height/2)-int(win_h/2)
     root.geometry(str(Show_W)+"x"+str(win_h)+"+"+str(Show_X)+"+"+str(Show_Y))#主窗口的大小以及在显示器上的位置
@@ -3922,8 +3923,10 @@ def UI_Page():#进行图像界面显示
                           bg=SETTINGS.get("lyric_color", "#FFEB78"))
     _lc_swatch.pack(side="left", padx=2)
 
-    bg_box = tk.LabelFrame(mbox, text=" 音乐页背景 ", font=("Microsoft YaHei", 9))
-    bg_box.pack(anchor="w", padx=8, pady=(4, 2), fill="x")
+    # [v2.6.9] 背景面板放到音乐播放器分区最前面，避免窗口高度不够被裁掉看不到
+    bg_box = tk.LabelFrame(mbox, text=" 音乐页背景（主题渐变/自定义渐变/背景图/纯色） ",
+                           font=("Microsoft YaHei", 9))
+    bg_box.pack(anchor="w", padx=8, pady=(6, 2), fill="x", before=row1)
 
     _bg_mode_var = tk.StringVar(
         value=_BG_MODE_NAMES.get(SETTINGS.get("music_bg_mode", "theme"), "主题色渐变"))
@@ -3933,7 +3936,7 @@ def UI_Page():#进行图像界面显示
             return
         try:
             _bg_prev  # 预览标签尚未创建时（初始化滑块）跳过
-            im = _new_bg(_theme_rgb()).resize((320, 160), Image.NEAREST)
+            im = _new_bg(_theme_rgb()).resize((160, 80), Image.NEAREST)  # [v2.6.9] 预览缩小，省出窗口高度
             ph = _ImageTk.PhotoImage(im)
             _bg_prev._photo = ph
             _bg_prev.config(image=ph, text="")
@@ -4025,7 +4028,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.8 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.9 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4279,17 +4282,18 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.8 (2026-12-19) · 暂停进度冻结版 <<<")
+print("  >>> 程序版本 v2.6.9 (2026-12-19) · 背景面板可见性修复版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
+print("  >>> v2.6.9: 背景面板移到设置页音乐区顶部 + 窗口加高 + 预览缩小，确保可见 <<<")
 print("  >>> v2.6.8: 暂停进度冻结(歌词不回开头) + 暂停时唱片停转 + 窗口兜底沿用状态 <<<")
 print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯色) + 实时预览 + 图片暗化 <<<")
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.8, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.6.9, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
