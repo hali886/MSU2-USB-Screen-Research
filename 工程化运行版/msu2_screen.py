@@ -105,6 +105,9 @@ PLAYER_STATE = {
     "pos_wrapped": False,  # [v2.6.6] 本轮是否已检测过循环回绕（防重复重置）
     "paused": False,       # [v2.6.8] 是否处于暂停（进度冻结中）
     "paused_pos": 0.0,     # [v2.6.8] 暂停时冻结的进度秒数
+    "arm_lift": 0.0,       # [v2.7.0] 唱臂抬起进度 0=搭在唱片上 1=抬到外侧托架
+    "manual_pos_t": 0.0,   # [v2.7.0] 手动对齐进度的时间戳（临时覆盖本地估算）
+    "manual_pos_base": 0.0,  # [v2.7.0] 手动对齐的进度基准秒数
     "lyric_color": (255, 235, 120),  # [v2.6.6] 歌词高亮色 RGB（设置页可选）
 }
 _player_lock = threading.Lock()
@@ -366,10 +369,9 @@ def _smtc_poll_loop():
                 if tl is not None:
                     _p = getattr(tl, "position", None)
                     _e = getattr(tl, "end_time", None)
-                    if _p is not None and hasattr(_p, "total_seconds"):
-                        position = float(_p.total_seconds())
-                    if _e is not None and hasattr(_e, "total_seconds"):
-                        duration = float(_e.total_seconds())
+                    # [v2.7.0] 兼容 timedelta / 原生 TimeSpan(duration 100ns) / 纯数字
+                    position = _timespan_seconds(_p)
+                    duration = _timespan_seconds(_e)
             except Exception:
                 pass
             cover = None
@@ -683,6 +685,29 @@ def _load_lyric_for(title, artist):
     return found_rows
 
 
+def _timespan_seconds(v):
+    """[v2.7.0] 兼容各版 winsdk 的 TimeSpan -> 秒。
+    新版 winsdk/winrt 的 TimelineProperties.position 可能是 datetime.timedelta
+    (有 total_seconds)，也可能是原生 TimeSpan(只有 duration，单位 100ns)。
+    旧代码只认 total_seconds，导致新版进度恒为 0，歌词与歌曲严重错位。"""
+    if v is None:
+        return 0.0
+    try:
+        if hasattr(v, "total_seconds"):
+            return float(v.total_seconds())
+    except Exception:
+        pass
+    try:
+        if hasattr(v, "duration"):
+            return float(v.duration) / 10000000.0  # 100ns 纳秒 -> 秒
+    except Exception:
+        pass
+    try:
+        return float(v)
+    except Exception:
+        return 0.0
+
+
 def _effective_position(title, status, smtc_pos, duration):
     """[v2.6.2] 估算真实播放进度（秒）：
        - SMTC 给了有效 position(>0) 就直接用（网易云有时给、有时不给）；
@@ -728,11 +753,21 @@ def _effective_position(title, status, smtc_pos, duration):
             PLAYER_STATE["pos_base"] = float(smtc_pos or 0.0)
             PLAYER_STATE["pos_base_t"] = now
             PLAYER_STATE["pos_wrapped"] = False
+            PLAYER_STATE["manual_pos_t"] = 0.0  # [v2.7.0] 换歌清除手动对齐
             return PLAYER_STATE["pos_base"]
 
         sp = float(smtc_pos or 0.0)
         base = float(PLAYER_STATE.get("pos_base", 0.0))
         bt = float(PLAYER_STATE.get("pos_base_t", now))
+
+        # [v2.7.0] 手动对齐优先：SMTC 无真实进度时，若用户刚手动对齐过，
+        # 用「手动基准 + 从对齐时刻起的累加」作为进度，避免歌词与歌曲差很多。
+        # 手动对齐在换歌或 SMTC 重新给出真实进度后自动失效。
+        manual_t = float(PLAYER_STATE.get("manual_pos_t", 0.0))
+        if sp <= 0.0 and manual_t > 0.0 and now - manual_t < 3600.0:
+            mbase = float(PLAYER_STATE.get("manual_pos_base", 0.0))
+            return mbase + (now - manual_t) if playing else mbase
+
         local_est = base + (now - bt) if playing else base
         wrapped = bool(PLAYER_STATE.get("pos_wrapped", False))
 
@@ -1230,10 +1265,27 @@ def _draw_vinyl(im, draw, snap, angle, playing, cx, cy, R, theme):
             draw.ellipse([cx - rr2, cy - rr2, cx + rr2, cy + rr2], outline=tuple(min(255, c + 30) for c in theme))
     # 中心孔
     draw.ellipse([cx - 2, cy - 2, cx + 2, cy + 2], fill=(12, 12, 20))
-    # 唱臂（静止，不随唱片转）：从右上角伸出，弯下来搭在唱片上，带唱头和支点
+    # [v2.7.0] 唱臂：播放时唱头落在纹路上；暂停时抬起、摆到唱片外侧托架（像真唱机）
+    # 支点固定在右上角，唱头位置随 arm_lift 在「播放位」和「停放位」之间插值
     pivot_x, pivot_y = cx + R - 3, cy - R + 4
-    head_x, head_y = cx + int(R * 0.30), cy - int(R * 0.28)
-    mid_x, mid_y = cx + int(R * 0.72), cy - int(R * 0.82)
+    lift = PLAYER_STATE.get("arm_lift", 0.0)
+    try:
+        lift = max(0.0, min(1.0, float(lift)))
+    except Exception:
+        lift = 0.0
+    # 播放位：唱头搭在唱片上（内圈右上方）
+    phx, phy = cx + int(R * 0.30), cy - int(R * 0.28)
+    pmx, pmy = cx + int(R * 0.72), cy - int(R * 0.82)
+    # 停放位：唱臂抬起，唱头摆到唱片右侧外面（离开盘面）
+    shx, shy = cx + R + 8, cy - int(R * 0.15)
+    smx, smy = cx + R + 2, cy - R + 4
+    head_x = int(phx + (shx - phx) * lift)
+    head_y = int(phy + (shy - phy) * lift)
+    mid_x = int(pmx + (smx - pmx) * lift)
+    mid_y = int(pmy + (smy - pmy) * lift)
+    # 唱头托架（停放位的小支架，仅在抬起时画）
+    if lift > 0.3:
+        draw.line([(shx - 2, shy + 5), (shx + 3, shy + 5)], fill=(150, 150, 160), width=2)
     # 支点底座
     draw.ellipse([pivot_x - 4, pivot_y - 4, pivot_x + 4, pivot_y + 4], fill=(200, 200, 210), outline=(120, 120, 130))
     # 唱臂主体（两段折线，白色带阴影）
@@ -1241,8 +1293,9 @@ def _draw_vinyl(im, draw, snap, angle, playing, cx, cy, R, theme):
     draw.line([(mid_x, mid_y), (head_x, head_y)], fill=(90, 90, 100), width=4)
     draw.line([(pivot_x, pivot_y), (mid_x, mid_y)], fill=(225, 225, 235), width=2)
     draw.line([(mid_x, mid_y), (head_x, head_y)], fill=(225, 225, 235), width=2)
-    # 唱头（落在纹路上的小方块）
-    draw.ellipse([head_x - 3, head_y - 3, head_x + 3, head_y + 3], fill=(235, 235, 245), outline=(120, 120, 130))
+    # 唱头（落在纹路上的小方块；抬起时略偏灰表示离盘）
+    hc = (235, 235, 245) if lift < 0.5 else (170, 170, 185)
+    draw.ellipse([head_x - 3, head_y - 3, head_x + 3, head_y + 3], fill=hc, outline=(120, 120, 130))
 
 
 def _page_vinyl(snap, angle, playing, theme):
@@ -1372,6 +1425,15 @@ def _render_music_image(snap):
             # [v2.6.3] 转速加快：20°/s → 42°/s（一圈约 8.5 秒），暂停时 angle 不变即停止
             PLAYER_STATE["spin"] = (PLAYER_STATE["spin"] + dt * 42.0) % 360.0
         angle = PLAYER_STATE["spin"]
+        # [v2.7.0] 唱臂抬升：播放时落回唱片(0)，暂停时抬到外侧托架(1)，约 0.5 秒过渡
+        target_lift = 0.0 if playing else 1.0
+        cur_lift = float(PLAYER_STATE.get("arm_lift", 0.0))
+        step = (dt / 0.5) if 0 < dt < 1.0 else 1.0
+        if cur_lift < target_lift:
+            cur_lift = min(target_lift, cur_lift + step)
+        elif cur_lift > target_lift:
+            cur_lift = max(target_lift, cur_lift - step)
+        PLAYER_STATE["arm_lift"] = cur_lift
 
     # ---- 自动轮播：定时切到下一子页（手动切页会重置计时）----
     with _player_lock:
@@ -1671,6 +1733,33 @@ def lyric_offset_reset():
     LYRIC_OFFSETS.pop(key, None)
     _save_player_to_settings()
     print("[歌词校准] 当前歌曲偏移已重置为 0")
+
+
+def music_align_position(seconds):
+    """[v2.7.0] 手动把播放进度对齐到指定秒数（SMTC 无进度时用）。
+    例如听网易云看到进度条在 1:20，就输入 80，歌词立刻跳到对应位置，
+    之后随播放继续走。换歌后自动失效。"""
+    try:
+        sec = float(seconds)
+    except Exception:
+        return
+    sec = max(0.0, min(sec, 24 * 3600.0))
+    with _player_lock:
+        PLAYER_STATE["manual_pos_base"] = sec
+        PLAYER_STATE["manual_pos_t"] = time.time()
+        PLAYER_STATE["pos_base"] = sec
+        PLAYER_STATE["pos_base_t"] = time.time()
+        PLAYER_STATE["paused_pos"] = sec
+        PLAYER_STATE["pos_wrapped"] = False
+    print("[进度] 已手动对齐到 %d:%02d，歌词从此处滚动" % (int(sec) // 60, int(sec) % 60))
+
+
+def music_align_nudge(delta):
+    """[v2.7.0] 在当前进度基础上快进/快退 delta 秒。"""
+    snap = get_smtc_snapshot()
+    eff = _effective_position(snap.get("title", ""), snap.get("status", ""),
+                              snap.get("position", 0.0), snap.get("duration", 0.0))
+    music_align_position(eff + float(delta))
 
 
 def music_set_lyric_color(hex_color):
@@ -3629,16 +3718,47 @@ def _pull_log_to_ui():
         pass
 
 
+def _mk_scroll(parent, notebook, tab_index):
+    """[v2.7.0] 给标签页加垂直滚动容器，返回用于放置控件的内层 frame。
+    鼠标滚轮在任一页都能滚动当前选中的页；内层宽度跟随容器，控件可 fill=x。"""
+    cv = tk.Canvas(parent, highlightthickness=0, bd=0)
+    sb = _ttk.Scrollbar(parent, orient="vertical", command=cv.yview)
+    inner = tk.Frame(cv)
+    _win = cv.create_window((0, 0), window=inner, anchor="nw")
+    inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+    cv.bind("<Configure>", lambda e: cv.itemconfig(_win, width=e.width))
+    cv.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    cv.pack(side="left", fill="both", expand=True)
+
+    def _wheel(e):
+        try:
+            if notebook.index("current") != tab_index:
+                return
+        except Exception:
+            pass
+        try:
+            if getattr(e, "delta", 0):
+                cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            else:
+                cv.yview_scroll(-1 if getattr(e, "num", 4) == 4 else 1, "units")
+        except Exception:
+            pass
+    cv.bind_all("<MouseWheel>", _wheel, add="+")
+    cv.bind_all("<Button-4>", _wheel, add="+")
+    cv.bind_all("<Button-5>", _wheel, add="+")
+    return inner
+
+
 def UI_Page():#进行图像界面显示
     global Label1,root,s1,s2,s3,Label2,Label3,Label4,Label5,Label6,Text1,APP_ROOT,LOG_TEXT
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.6.9")#设置标题
+    root.title("USB屏幕助手 v2.7.0")#设置标题
     size_show=pyautogui.size()
-    # 标签页 + 底部页面选择按钮 + v2.6音乐控制区 + v2.6.9背景面板需要额外高度
-    # 取屏幕可用高度与内容高度的最小值，避免小屏上窗口超出显示器
-    win_h = min(size_show.height - 60, Show_H + 520)
+    # [v2.7.0] 音乐控制区拆到独立「音乐」标签页 + 各页可滚动，窗口恢复正常高度
+    win_h = min(size_show.height - 60, Show_H + 260)
     Show_X=int(size_show.width/2)-int(Show_W/2)
     Show_Y=int(size_show.height/2)-int(win_h/2)
     root.geometry(str(Show_W)+"x"+str(win_h)+"+"+str(Show_X)+"+"+str(Show_Y))#主窗口的大小以及在显示器上的位置
@@ -3650,9 +3770,14 @@ def UI_Page():#进行图像界面显示
     tab_main = tk.Frame(notebook)
     tab_log = tk.Frame(notebook)
     tab_set = tk.Frame(notebook)
+    tab_music = tk.Frame(notebook)  # [v2.7.0] 独立音乐设置页
     notebook.add(tab_main, text="主控")
     notebook.add(tab_log, text="日志")
     notebook.add(tab_set, text="设置")
+    notebook.add(tab_music, text="音乐")
+    # [v2.7.0] 设置页与音乐页内容可滚动，控件全部放内层 frame
+    set_body = _mk_scroll(tab_set, notebook, 2)
+    music_body = _mk_scroll(tab_music, notebook, 3)
 
     # ---------------- 主控页（沿用原布局，父容器改为 tab_main）----------------
     btn1=tk.Button(tab_main,text="上翻页",height=1,width=8)
@@ -3771,9 +3896,9 @@ def UI_Page():#进行图像界面显示
         pass
 
     # ---------------- 设置页 ----------------
-    tk.Label(tab_set, text="设置", font=("Microsoft YaHei", 13, "bold")).pack(anchor="w", padx=12, pady=(14, 8))
+    tk.Label(set_body, text="设置", font=("Microsoft YaHei", 13, "bold")).pack(anchor="w", padx=12, pady=(14, 8))
 
-    tk.Label(tab_set, text="关闭主窗口时：", font=("Microsoft YaHei", 10)).pack(anchor="w", padx=12)
+    tk.Label(set_body, text="关闭主窗口时：", font=("Microsoft YaHei", 10)).pack(anchor="w", padx=12)
     close_var = tk.StringVar(value=SETTINGS.get("close_action", "ask"))
 
     def _on_close_setting():
@@ -3787,10 +3912,10 @@ def UI_Page():#进行图像界面显示
         ("隐藏到系统托盘（后台继续运行）", "tray"),
         ("直接退出程序", "quit"),
     ]:
-        tk.Radiobutton(tab_set, text=txt, variable=close_var, value=val,
+        tk.Radiobutton(set_body, text=txt, variable=close_var, value=val,
                        command=_on_close_setting, anchor="w", justify="left").pack(fill="x", padx=26, pady=1)
 
-    tk.Label(tab_set, text="其他：", font=("Microsoft YaHei", 10)).pack(anchor="w", padx=12, pady=(12, 2))
+    tk.Label(set_body, text="其他：", font=("Microsoft YaHei", 10)).pack(anchor="w", padx=12, pady=(12, 2))
     auto_start_var = tk.IntVar(value=1 if SETTINGS.get("autostart", False) else 0)
 
     def _on_autostart():
@@ -3801,7 +3926,7 @@ def UI_Page():#进行图像界面显示
         save_settings()
         print("[设置] 开机自启:", "开启" if SETTINGS["autostart"] else "关闭")
 
-    tk.Checkbutton(tab_set, text="开机自动启动（写入当前用户启动项）",
+    tk.Checkbutton(set_body, text="开机自动启动（写入当前用户启动项）",
                    variable=auto_start_var, command=_on_autostart, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
 
     def _on_logfile_toggle():
@@ -3813,7 +3938,7 @@ def UI_Page():#进行图像界面显示
         print("[设置] 日志文件:", "开启" if SETTINGS["log_to_file"] else "关闭")
 
     logfile_var = tk.IntVar(value=1 if SETTINGS.get("log_to_file", True) else 0)
-    tk.Checkbutton(tab_set, text="日志写入文件（msu2.log，超过2MB自动轮转）",
+    tk.Checkbutton(set_body, text="日志写入文件（msu2.log，超过2MB自动轮转）",
                    variable=logfile_var, command=_on_logfile_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
 
     def _on_smtc_toggle():
@@ -3821,7 +3946,7 @@ def UI_Page():#进行图像界面显示
         print("[设置] 音乐信息读取:", "开启" if SMTC_ENABLED[0] else "关闭")
 
     smtc_var = tk.IntVar(value=1 if SMTC_ENABLED[0] else 0)
-    tk.Checkbutton(tab_set, text="读取音乐播放信息(系统媒体/SMTC,用于音乐页)",
+    tk.Checkbutton(set_body, text="读取音乐播放信息(系统媒体/SMTC,用于音乐页)",
                    variable=smtc_var, command=_on_smtc_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
 
     # [v2.5] 歌词：打开歌词目录（把 lrc/txt 按歌名放进去即可滚动显示）
@@ -3844,9 +3969,9 @@ def UI_Page():#进行图像界面显示
         print("[设置] 相册/时钟背景地址互换:", "开启" if SETTINGS["swap_photo_clock"] else "关闭")
         print("[设置] 相册页Flash页=%d, 时钟页Flash页=%d" % (_addr_photo(), _addr_clock()))
 
-    tk.Checkbutton(tab_set, text="相册/时钟背景地址互换（烧的图跑到另一页就切换这个）",
+    tk.Checkbutton(set_body, text="相册/时钟背景地址互换（烧的图跑到另一页就切换这个）",
                    variable=swap_var, command=_on_swap_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
-    tk.Button(tab_set, text="打开歌词目录（放入 歌名.lrc 即可滚动歌词）",
+    tk.Button(set_body, text="打开歌词目录（放入 歌名.lrc 即可滚动歌词）",
               command=_open_lyric_dir).pack(anchor="w", padx=26, pady=4)
 
     def _show_smtc_diag():
@@ -3855,6 +3980,8 @@ def UI_Page():#进行图像界面显示
         msg += snap.get("diag") or "（暂无，请播放网易云几秒后再点）"
         msg += "\n\n选中来源: " + (snap.get("chosen") or "<无>")
         msg += "\n选中标题: " + (snap.get("title") or "<无>")
+        msg += "\nSMTC进度: %.1fs / %.1fs" % (snap.get("position") or 0.0, snap.get("duration") or 0.0)
+        msg += "\n播放状态: %s" % _status_label(snap.get("status", ""))
         msg += "\n\n—— 若列表为空或没有网易云 ——\n"
         msg += "1) 网易云音乐需开启「设置 → 允许操作系统媒体控制/桌面歌词」\n"
         msg += "2) 先播放一首歌,等几秒再点本按钮\n"
@@ -3865,11 +3992,16 @@ def UI_Page():#进行图像界面显示
             print("[SMTC诊断]", msg)
         print("[SMTC诊断] 用户手动触发:\n" + msg)
 
-    tk.Button(tab_set, text="SMTC 诊断（查为什么读不到网易云）",
+    tk.Button(set_body, text="SMTC 诊断（查为什么读不到网易云）",
               command=_show_smtc_diag).pack(anchor="w", padx=26, pady=4)
 
+    # [v2.7.0] 音乐独立页标题
+    tk.Label(music_body, text="音乐播放器", font=("Microsoft YaHei", 13, "bold")).pack(anchor="w", padx=12, pady=(14, 2))
+    tk.Label(music_body, text="唱片 / 播放 / 歌词三页 · 背景 · 歌词校准都在这里",
+             font=("Microsoft YaHei", 9), fg="gray").pack(anchor="w", padx=12, pady=(0, 4))
+
     # [v2.6] 音乐播放器控制区：三子页 / 轮播 / 歌词校准
-    mbox = tk.LabelFrame(tab_set, text="音乐播放器（唱片 / 歌词页）", font=("Microsoft YaHei", 9, "bold"))
+    mbox = tk.LabelFrame(music_body, text="音乐播放器（唱片 / 歌词页）", font=("Microsoft YaHei", 9, "bold"))
     mbox.pack(fill="x", padx=12, pady=(12, 2), ipady=4)
 
     page_names_sub = ["① 唱片页", "② 播放页", "③ 歌词页"]
@@ -3902,6 +4034,21 @@ def UI_Page():#进行图像界面显示
               command=lambda: lyric_adjust(0.5)).pack(side="left", padx=3)
     tk.Button(row3, text="重置", width=6,
               command=lyric_offset_reset).pack(side="left", padx=3)
+
+    # [v2.7.0] 进度对齐：SMTC 无进度/差很多时，直接把歌词定位到歌曲当前时间
+    row_align = tk.Frame(mbox); row_align.pack(anchor="w", padx=8, pady=2)
+    tk.Label(row_align, text="进度对齐:", font=("Microsoft YaHei", 9)).pack(side="left")
+    _align_var = tk.StringVar(value="0")
+    tk.Entry(row_align, textvariable=_align_var, width=6).pack(side="left", padx=(2, 0))
+    tk.Label(row_align, text="秒", font=("Microsoft YaHei", 8)).pack(side="left")
+    tk.Button(row_align, text="定位", width=6,
+              command=lambda: music_align_position(_align_var.get())).pack(side="left", padx=3)
+    tk.Button(row_align, text="退10s", width=6,
+              command=lambda: music_align_nudge(-10)).pack(side="left", padx=2)
+    tk.Button(row_align, text="进10s", width=6,
+              command=lambda: music_align_nudge(10)).pack(side="left", padx=2)
+    tk.Label(row_align, text="(看网易云进度条填秒数,如 80)",
+             font=("Microsoft YaHei", 8), fg="gray").pack(side="left", padx=3)
 
     # [v2.6.7] 外观：歌词颜色 + 背景（模式/自定义渐变/背景图/暗化/实时预览）
     row_look = tk.Frame(mbox); row_look.pack(anchor="w", padx=8, pady=2)
@@ -4023,12 +4170,12 @@ def UI_Page():#进行图像界面显示
     tk.Button(row4, text="打开缓存目录", width=12,
               command=music_open_cache_dir).pack(side="left", padx=6)
 
-    tk.Button(tab_set, text="打开日志文件", command=lambda: _tray_open_log()).pack(anchor="w", padx=26, pady=6)
-    tk.Label(tab_set, text="配置文件：" + CONFIG_PATH, font=("Microsoft YaHei", 8), fg="gray",
+    tk.Button(set_body, text="打开日志文件", command=lambda: _tray_open_log()).pack(anchor="w", padx=26, pady=6)
+    tk.Label(set_body, text="配置文件：" + CONFIG_PATH, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
+    tk.Label(set_body, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(tab_set, text="MSU2 USB 屏幕助手 v2.6.9 · 三页音乐播放器版", font=("Microsoft YaHei", 8),
+    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.7.0 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4282,18 +4429,19 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.6.9 (2026-12-19) · 背景面板可见性修复版 <<<")
+print("  >>> 程序版本 v2.7.0 (2026-12-19) · 独立音乐页 + 唱针抬起 + 进度对齐版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
-print("  >>> v2.6.9: 背景面板移到设置页音乐区顶部 + 窗口加高 + 预览缩小，确保可见 <<<")
+print("  >>> v2.7.0: 独立「音乐」设置页+各页可滚动 + 暂停唱针抬起 + SMTC进度兼容/手动对齐 <<<")
+print("  >>> v2.6.9: 背景面板移到设置页音乐区顶部 + 窗口加高 + 预览缩小 <<<")
 print("  >>> v2.6.8: 暂停进度冻结(歌词不回开头) + 暂停时唱片停转 + 窗口兜底沿用状态 <<<")
 print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯色) + 实时预览 + 图片暗化 <<<")
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.6.9, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.7.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
