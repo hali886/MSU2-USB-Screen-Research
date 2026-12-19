@@ -71,12 +71,29 @@ except Exception as _e:
 SMTC_STATE = {
     "title": "", "artist": "", "album": "", "status": "",
     "position": 0.0, "duration": 0.0, "cover": None, "updated": 0.0,
+    "pos_t": 0.0,  # [v2.8.0] position 采样时刻(monotonic)，用于补偿采样滞后
     "sessions": 0, "diag": "", "chosen": "",
     "lyric_prev": "", "lyric_cur": "", "lyric_next": "",  # [v2.5] 本地歌词滚动
 }
 SMTC_DIAG = [""]  # 最近一次诊断文本（设置页/日志可查）
 _smtc_lock = threading.Lock()
 SMTC_ENABLED = [True]  # 可在设置页关闭
+
+# [v2.8.0] 桌面歌词窗口 OCR 校准状态
+OCR_STATE = {
+    "available": False,     # 本机是否支持系统 OCR（winsdk + 中文语言包）
+    "enabled": True,        # 设置开关（运行时同步自 SETTINGS）
+    "window_found": False,  # 是否找到网易云桌面歌词窗口
+    "last_text": "",        # 最近一次识别到的歌词文本
+    "last_sec": -1.0,       # 最近一次匹配到的歌词行时间轴
+    "match_count": 0,       # 成功校准次数
+    "fail_reason": "",      # 最近失败原因（诊断用）
+    "diag": "",             # 最近一次诊断摘要
+}
+_ocr_lock = threading.Lock()
+_ocr_engine = [None]        # OcrEngine 单例（创建开销大，只建一次）
+_ocr_init_done = [False]
+_OCR_LOG_GAP = [0.0]        # 日志限流：距上次打印的时间
 _last_smtc_title = [""]  # [v2.6.1] 上次SMTC标题，用于封面诊断只在换歌时打印
 _smtc_cover_try = [0]    # [v2.6.2] 当前歌曲已尝试读取SMTC封面的次数（限流，避免日志刷爆）
 
@@ -109,6 +126,10 @@ PLAYER_STATE = {
     "arm_lift": 0.0,       # [v2.7.0] 唱臂抬起进度 0=搭在唱片上 1=抬到外侧托架
     "manual_pos_t": 0.0,   # [v2.7.0] 手动对齐进度的时间戳（临时覆盖本地估算）
     "manual_pos_base": 0.0,  # [v2.7.0] 手动对齐的进度基准秒数
+    # [v2.8.0] 桌面歌词 OCR 校准：识别到当前歌词行 -> 反查时间轴作为权威进度
+    "ocr_pos_base": 0.0,     # OCR 校准到的歌词行时间轴秒数
+    "ocr_pos_t": 0.0,        # 校准时刻（monotonic）
+    "ocr_title": "",         # 校准对应的曲名（换歌失效）
     "lyric_color": (255, 235, 120),  # [v2.6.6] 歌词高亮色 RGB（设置页可选）
 }
 _player_lock = threading.Lock()
@@ -346,6 +367,7 @@ def _smtc_poll_loop():
                     SMTC_STATE["cover"] = None
                     SMTC_STATE["position"] = 0.0
                     SMTC_STATE["duration"] = 0.0
+                    SMTC_STATE["pos_t"] = 0.0
                     SMTC_STATE["sessions"] = len(sessions)
                     SMTC_STATE["diag"] = " | ".join(diag_lines) + ("  [窗口兜底]" if wt else "")
                     SMTC_STATE["chosen"] = "window-title" if wt else ""
@@ -402,6 +424,7 @@ def _smtc_poll_loop():
                                   duration=duration, cover=cover,
                                   sessions=len(sessions), chosen=chosen,
                                   diag=" | ".join(diag_lines),
+                                  pos_t=time.monotonic(),  # [v2.8.0] 采样时刻，渲染时补偿滞后
                                   updated=time.time())
         except Exception as _e:
             with _smtc_lock:
@@ -460,6 +483,288 @@ def _window_title_fallback():
         return (title or None), (artist or None)
     except Exception as _e:
         return None, None
+
+
+# ============================================================
+# [v2.8.0 新增] 桌面歌词窗口 OCR 校准
+# 思路：网易云「桌面歌词」窗口显示的就是网易云自己判定"当前正在唱"的那一行，
+# 它和声音是严格同步的。用系统自带 OCR(Windows.Media.Ocr，零体积) 读出这一行，
+# 在本地歌词时间轴里模糊匹配到对应行，把进度校准到该行时间——彻底消除
+# "程序计时器 vs 网易云计时器"的累计误差（比猜 SMTC position 更准）。
+# 任何异常都吞掉并自动降级到 SMTC/本地计时，绝不影响投屏与串口。
+# ============================================================
+def _ocr_init_engine():
+    """惰性初始化系统 OCR 引擎。中文系统自带 zh-CN 识别器；否则用用户配置语言。
+    返回 True/False。只尝试一次，失败后不再重试（避免每轮刷日志）。"""
+    if _ocr_init_done[0]:
+        return _ocr_engine[0] is not None
+    _ocr_init_done[0] = True
+    try:
+        from winsdk.windows.media.ocr import OcrEngine
+        from winsdk.windows.globalization import Language
+        eng = None
+        try:
+            eng = OcrEngine.try_create_from_language(Language("zh-CN"))
+        except Exception:
+            pass
+        if eng is None:
+            try:
+                eng = OcrEngine.try_create_from_user_profile_languages()
+            except Exception:
+                pass
+        _ocr_engine[0] = eng
+    except Exception as _e:
+        _ocr_engine[0] = None
+    ok = _ocr_engine[0] is not None
+    with _ocr_lock:
+        OCR_STATE["available"] = ok
+        if not ok:
+            OCR_STATE["fail_reason"] = "系统 OCR 不可用（缺 winsdk 或中文语言包）"
+    print("[歌词OCR] 引擎初始化:", "可用(系统自带,零体积)" if ok else "不可用，将降级到SMTC/本地计时")
+    return ok
+
+
+def _find_netease_lyric_windows():
+    """枚举网易云进程(cloudmusic.exe)的所有可见顶层窗口，返回 [(hwnd,l,t,r,b),...]。
+    桌面歌词窗口通常是无边框置顶的一条，但也可能和用户主窗口混淆，这里先全部返回，
+    由截图 OCR 阶段按"识别出的文字是否像歌词"来判定哪个是歌词窗口。纯 ctypes。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        found = []
+
+        def _cb(hwnd, lparam):
+            try:
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                pid = wintypes.DWORD()
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                proc = ""
+                try:
+                    proc = (psutil.Process(pid.value).name() or "").lower()
+                except Exception:
+                    pass
+                if "cloudmusic" not in proc:
+                    return True
+                r = wintypes.RECT()
+                u32.GetWindowRect(hwnd, ctypes.byref(r))
+                w, h = r.right - r.left, r.bottom - r.top
+                if w < 80 or h < 20:  # 太小，不是歌词窗口
+                    return True
+                found.append((hwnd, r.left, r.top, r.right, r.bottom))
+            except Exception:
+                pass
+            return True
+
+        u32.EnumWindows(EnumWindowsProc(_cb), 0)
+        return found
+    except Exception:
+        return []
+
+
+def _grab_window_pil(l, t, r, b):
+    """截取屏幕矩形为 PIL 图像。优先 pyautogui.screenshot(region)。
+    返回 PIL.Image 或 None。"""
+    try:
+        w, h = r - l, b - t
+        if w <= 0 or h <= 0 or w > 4000 or h > 2000:
+            return None
+        try:
+            im = pyautogui.screenshot(region=(l, t, w, h))
+            return im.convert("RGB")
+        except Exception:
+            pass
+        # 兜底：ImageGrab 全屏裁剪
+        try:
+            from PIL import ImageGrab
+            im = ImageGrab.grab(bbox=(l, t, r, b))
+            return im.convert("RGB")
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _ocr_pil_to_text(im):
+    """PIL 图像 -> 系统 OCR -> 文本。内部把 PNG 字节写进 WinRT 内存流。"""
+    eng = _ocr_engine[0]
+    if eng is None or im is None:
+        return ""
+    try:
+        from winsdk.windows.media.ocr import OcrEngine
+        from winsdk.windows.graphics.imaging import BitmapDecoder
+        from winsdk.windows.storage.streams import InMemoryRandomAccessStream, DataWriter
+        # 放大 2 倍提升小字识别率
+        try:
+            w, h = im.size
+            im = im.resize((w * 2, h * 2))
+        except Exception:
+            pass
+        buf = _io.BytesIO()
+        im.save(buf, format="PNG")
+        data = buf.getvalue()
+        stream = InMemoryRandomAccessStream()
+        writer = DataWriter(stream)
+        writer.write_bytes(data)
+        try:
+            _await_winrt(writer.store_async(), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            stream.seek(0)
+        except Exception:
+            pass
+        decoder = _await_winrt(BitmapDecoder.create_async(stream), timeout=5.0)
+        if decoder is None:
+            return ""
+        bmp = _await_winrt(decoder.get_software_bitmap_async(), timeout=5.0)
+        if bmp is None:
+            return ""
+        result = _await_winrt(eng.recognize_async(bmp), timeout=8.0)
+        if result is None:
+            return ""
+        parts = []
+        try:
+            for line in result.lines:
+                parts.append(str(line.text))
+        except Exception:
+            pass
+        return "\n".join(parts).strip()
+    except Exception:
+        return ""
+
+
+def _norm_lyric_text(s):
+    """歌词文本归一化：去空白/标点/常见前缀，用于模糊匹配。"""
+    import re
+    s = str(s or "")
+    # 去掉时间戳、·、♪、空格、常见标点
+    s = re.sub(r"\[\d+:\d+(?:\.\d+)?\]", "", s)
+    s = re.sub(r"[\s·•♪♫~～\-—_,.，。!！?？:：'\"“”‘’()（）\[\]【】/\\]+", "", s)
+    return s.lower()
+
+
+def _match_lyric_line(text, rows):
+    """把 OCR 文本与歌词行时间轴模糊匹配，返回匹配到的秒数；匹配不上返回 None。
+    rows: [(sec, lyric_text), ...]。用字符集合重合度 + 相似度，容忍 OCR 个别错字。"""
+    import difflib
+    q = _norm_lyric_text(text)
+    if not q or not rows:
+        return None
+    best = None
+    best_score = 0.0
+    for sec, line in rows:
+        cand = _norm_lyric_text(line)
+        if not cand:
+            continue
+        # 完全包含：高分
+        if q == cand:
+            score = 1.0
+        elif q in cand or cand in q:
+            score = 0.92
+        else:
+            score = difflib.SequenceMatcher(None, q, cand).ratio()
+        # 短文本(如"后期:xxx")误判风险高，要求更高阈值
+        thr = 0.55 if len(q) >= 6 else 0.72
+        if score > best_score:
+            best_score, best = score, sec
+    # 太短的文本即使匹配分高也要求更严，避免把"♪"" Love "这种匹配到歌词
+    if best is None or best_score < 0.55:
+        return None
+    return best if len(q) >= 4 else None
+
+
+def _ocr_log(msg, force=False):
+    """限流日志：默认每 10 秒最多一条，避免刷屏。"""
+    now = time.monotonic()
+    if force or now - _OCR_LOG_GAP[0] >= 10.0:
+        print("[歌词OCR] " + msg)
+        _OCR_LOG_GAP[0] = now
+
+
+def _lyric_ocr_poll_loop():
+    """后台轮询：定期截取网易云窗口 → OCR → 匹配歌词行 → 校准进度。
+    只在播放中、有歌词、开关打开时工作；失败静默降级。"""
+    while True:
+        try:
+            time.sleep(1.0)
+            if not SETTINGS.get("lyric_ocr_enabled", True):
+                with _ocr_lock:
+                    OCR_STATE["enabled"] = False
+                continue
+            with _ocr_lock:
+                OCR_STATE["enabled"] = True
+            # 引擎只初始化一次
+            if not _ocr_init_engine():
+                continue
+            snap = get_smtc_snapshot()
+            if not _is_playing(snap.get("status", "")):
+                continue  # 暂停/停止时不校准，避免冻结进度被改动
+            title = snap.get("title", "") or ""
+            artist = snap.get("artist", "") or ""
+            if not title:
+                continue
+            rows = _load_lyric_for(title, artist)
+            if not rows:
+                continue  # 没有本地歌词，无法反查时间轴
+            # 找网易云窗口并逐个截图 OCR（歌词窗口通常是其中一条）
+            wins = _find_netease_lyric_windows()
+            with _ocr_lock:
+                OCR_STATE["window_found"] = bool(wins)
+            if not wins:
+                _ocr_log("未找到网易云窗口（需播放并开启桌面歌词）")
+                continue
+            matched = None
+            best_text = ""
+            # 优先截图较小的窗口（桌面歌词条通常扁而宽），最多试 6 个，控制耗时
+            wins_sorted = sorted(wins, key=lambda x: (x[4] - x[2]) * (x[3] - x[1]))
+            for hwnd, l, t, r, b in wins_sorted[:6]:
+                im = _grab_window_pil(l, t, r, b)
+                if im is None:
+                    continue
+                text = _ocr_pil_to_text(im)
+                if not text:
+                    continue
+                best_text = text
+                sec = _match_lyric_line(text, rows)
+                if sec is not None:
+                    matched = sec
+                    break
+            if matched is None:
+                if best_text:
+                    _ocr_log("识别到文字但未匹配歌词行: %s" % best_text[:24].replace("\n", " "))
+                continue
+            # 匹配成功：把进度校准到该歌词行时间
+            with _player_lock:
+                PLAYER_STATE["ocr_pos_base"] = float(matched)
+                PLAYER_STATE["ocr_pos_t"] = time.monotonic()
+                PLAYER_STATE["ocr_title"] = _stable_title(title) or title
+            with _ocr_lock:
+                OCR_STATE["last_text"] = best_text[:60]
+                OCR_STATE["last_sec"] = float(matched)
+                OCR_STATE["match_count"] += 1
+                OCR_STATE["fail_reason"] = ""
+                OCR_STATE["diag"] = "已校准到 %d:%02d「%s」" % (
+                    int(matched) // 60, int(matched) % 60, best_text[:18].replace("\n", " "))
+            _ocr_log("校准到 %d:%02d「%s」" % (int(matched) // 60, int(matched) % 60,
+                                            best_text[:18].replace("\n", " ")), force=True)
+            time.sleep(max(0.5, float(SETTINGS.get("lyric_ocr_interval", 2.0))))
+        except Exception as _e:
+            _ocr_log("轮询异常(已忽略): %s" % _e)
+            time.sleep(2.0)
+
+
+def start_lyric_ocr():
+    """[v2.8.0] 启动桌面歌词 OCR 校准线程（失败不影响主程序）。"""
+    try:
+        t = threading.Thread(target=_lyric_ocr_poll_loop, daemon=True, name="LyricOCR")
+        t.start()
+        return t
+    except Exception as _e:
+        print("[歌词OCR] 启动失败:", _e)
+        return None
 
 
 def start_smtc_reader():
@@ -709,12 +1014,13 @@ def _timespan_seconds(v):
         return 0.0
 
 
-def _effective_position(title, status, smtc_pos, duration):
-    """[v2.6.2] 估算真实播放进度（秒）：
-       - SMTC 给了有效 position(>0) 就直接用（网易云有时给、有时不给）；
+def _effective_position(title, status, smtc_pos, duration, pos_t=0.0):
+    """[v2.8.0] 估算真实播放进度（秒）：
+       - SMTC 给了有效 position(>0) 就用，并补偿采样滞后（position 是 pos_t 时刻采的，
+         渲染时已经过去 now-pos_t 秒，不补会稳定慢 0~1.5 秒 → 歌词和声音对不上）；
        - SMTC 不给(position<=0) 时本地按播放状态累加：播放走、暂停停、换歌归零。
-       这样即使网易云不暴露 timeline，歌词也能随播放滚动，而不是永远停第一行。"""
-    now = time.time()
+       - 全程用 time.monotonic() 单调时钟，不受系统时间被手动调整/NTP 校时影响。"""
+    now = time.monotonic()
     playing = _is_playing(status)
     stable = _stable_title(title) or title
     dur = float(duration or 0.0)
@@ -746,6 +1052,7 @@ def _effective_position(title, status, smtc_pos, duration):
             PLAYER_STATE["pos_base_t"] = now
             PLAYER_STATE["pos_wrapped"] = False
             PLAYER_STATE["last_real_sp"] = 0.0  # [v2.7.2] 恢复播放重置回绕基准
+            PLAYER_STATE["ocr_pos_t"] = 0.0  # [v2.8.0] 暂停后OCR校准失效，等重新识别
             print("[进度] 恢复播放，从 %.1fs 继续" % base)
             # 继续下面的换歌/回绕/校准逻辑；pos_title 未动，真换歌仍会归零
 
@@ -757,6 +1064,7 @@ def _effective_position(title, status, smtc_pos, duration):
             PLAYER_STATE["pos_wrapped"] = False
             PLAYER_STATE["last_real_sp"] = 0.0  # [v2.7.2] 换歌重置回绕基准
             PLAYER_STATE["manual_pos_t"] = 0.0  # [v2.7.0] 换歌清除手动对齐
+            PLAYER_STATE["ocr_pos_t"] = 0.0  # [v2.8.0] 换歌清除OCR校准
             return PLAYER_STATE["pos_base"]
 
         sp = float(smtc_pos or 0.0)
@@ -776,18 +1084,42 @@ def _effective_position(title, status, smtc_pos, duration):
         manual_t = float(PLAYER_STATE.get("manual_pos_t", 0.0))
         manual_active = sp <= 0.0 and manual_t > 0.0 and now - manual_t < 3600.0
 
+        # ---- [v2.8.0] 桌面歌词 OCR 校准（融合，最高优先级）----
+        # OCR 读到的是网易云"正在显示"的歌词行，与声音严格同步。用它周期性纠正
+        # 本地计时/SMTC 的累计误差。为避免行级精度造成歌词回跳，只在偏差>2.5s时才
+        # 纠正；偏差小则不打断，继续走 SMTC/本地逻辑保持平滑。
+        # 单曲循环也走这里：OCR识别到第一行(≈0)，而本地进度接近dur → 被拉回开头→歌词重滚。
+        ocr_t = float(PLAYER_STATE.get("ocr_pos_t", 0.0))
+        ocr_title = PLAYER_STATE.get("ocr_title", "")
+        if ocr_t > 0.0 and ocr_title == stable and (now - ocr_t) < 8.0:
+            obase = float(PLAYER_STATE.get("ocr_pos_base", 0.0))
+            ocr_proj = obase + (now - ocr_t)
+            ref = sp if sp > 0.0 else (base + (now - bt))
+            if abs(ref - ocr_proj) > 2.5:
+                PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = ocr_proj, now
+                PLAYER_STATE["manual_pos_t"] = 0.0
+                PLAYER_STATE["last_real_sp"] = ocr_proj
+                return ocr_proj
+            # 偏差小：不打断，继续下面的 SMTC/本地逻辑保持平滑
+
         # ---- 情况A：SMTC 有真实进度 ----
         if sp > 0.0:
+            # [v2.8.0 关键修复] 补偿采样滞后：SMTC 线程每 1.5s 采一次 position，
+            # 渲染时直接返回这个旧值会让歌词稳定慢 0~1.5s。按采样时刻补上时间差。
+            age = (now - pos_t) if pos_t > 0.0 else 0.0
+            if age < 0.0 or age > 5.0:  # 采样时刻缺失/异常则不补，避免跳变
+                age = 0.0
+            sp_real = sp + age
             # 记录上一次真实进度，用于检测回绕（末尾 -> 开头）
             prev_sp = float(PLAYER_STATE.get("last_real_sp", 0.0))
-            if dur > 0 and prev_sp > dur * 0.6 and sp < prev_sp - dur * 0.35:
+            if dur > 0 and prev_sp > dur * 0.6 and sp_real < prev_sp - dur * 0.35:
                 # 进度大回退 = 循环回到开头，重置歌词
-                print("[进度] 检测到循环回绕(%.1f->%.1fs)，歌词重新滚动" % (prev_sp, sp))
+                print("[进度] 检测到循环回绕(%.1f->%.1fs)，歌词重新滚动" % (prev_sp, sp_real))
                 PLAYER_STATE["manual_pos_t"] = 0.0  # 循环后清掉手动对齐
-            PLAYER_STATE["last_real_sp"] = sp
-            PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = sp, now
+            PLAYER_STATE["last_real_sp"] = sp_real
+            PLAYER_STATE["pos_base"], PLAYER_STATE["pos_base_t"] = sp_real, now
             PLAYER_STATE["manual_pos_t"] = 0.0  # 有真实进度，手动对齐自动失效
-            return sp
+            return sp_real
 
         # ---- 情况B：SMTC 无进度，本地累加（含手动对齐）----
         if manual_active:
@@ -1591,7 +1923,8 @@ def show_PC_Music():
 
     # [v2.6.2] 估算真实进度：SMTC 有真实 position 就用，没有就本地累加（网易云常不给）
     eff_pos = _effective_position(title, snap.get("status", ""),
-                                  snap.get("position", 0.0), snap.get("duration", 0.0))
+                                  snap.get("position", 0.0), snap.get("duration", 0.0),
+                                  snap.get("pos_t", 0.0))
     snap["position"] = eff_pos  # 进度条也用估算值，随播放推进
     # 本地歌词同步：应用当前歌曲的时间偏移（+ 表示歌词延后）
     try:
@@ -1657,6 +1990,10 @@ DEFAULT_SETTINGS = {
     "music_bg_bottom": "#05050A",    # 自定义渐变底部色
     "music_bg_image": "",            # 背景图路径（导入后统一存到程序目录 music_bg_user.png）
     "music_bg_dim": 40,              # 背景图暗化程度 0~85，保证文字可读
+    # [v2.8.0] 桌面歌词窗口 OCR 校准：捕捉网易云桌面歌词窗口，识别当前歌词行反查时间轴，
+    # 彻底消除"程序计时器 vs 网易云计时器"的误差。失败自动降级到 SMTC/本地计时。
+    "lyric_ocr_enabled": True,       # 是否开启歌词窗口 OCR 校准
+    "lyric_ocr_interval": 2.0,       # OCR 间隔秒（太小耗 CPU，太大会漏行）
 }
 
 
@@ -1839,11 +2176,12 @@ def music_align_position(seconds):
     except Exception:
         return
     sec = max(0.0, min(sec, 24 * 3600.0))
+    now = time.monotonic()  # [v2.8.0] 与进度计算统一用单调时钟
     with _player_lock:
         PLAYER_STATE["manual_pos_base"] = sec
-        PLAYER_STATE["manual_pos_t"] = time.time()
+        PLAYER_STATE["manual_pos_t"] = now
         PLAYER_STATE["pos_base"] = sec
-        PLAYER_STATE["pos_base_t"] = time.time()
+        PLAYER_STATE["pos_base_t"] = now
         PLAYER_STATE["paused_pos"] = sec
         PLAYER_STATE["pos_wrapped"] = False
     print("[进度] 已手动对齐到 %d:%02d，歌词从此处滚动" % (int(sec) // 60, int(sec) % 60))
@@ -1853,7 +2191,8 @@ def music_align_nudge(delta):
     """[v2.7.0] 在当前进度基础上快进/快退 delta 秒。"""
     snap = get_smtc_snapshot()
     eff = _effective_position(snap.get("title", ""), snap.get("status", ""),
-                              snap.get("position", 0.0), snap.get("duration", 0.0))
+                              snap.get("position", 0.0), snap.get("duration", 0.0),
+                              snap.get("pos_t", 0.0))
     music_align_position(eff + float(delta))
 
 
@@ -1967,6 +2306,17 @@ def music_open_cache_dir():
         _mb.showinfo("缓存目录", "歌词缓存：%s\n封面缓存：%s" % (ld, cd))
     print("[缓存] 歌词缓存:", ld)
     print("[缓存] 封面缓存:", cd)
+
+
+def music_open_lyric_cache_dir():
+    """[v2.8.0] 直接打开「歌词缓存」文件夹（lyrics_cache）。
+    用户要手动放/检查歌词时最常用；与「打开缓存目录」(封面) 分开。"""
+    ld, _cd = _cache_dirs()
+    try:
+        os.startfile(ld)
+    except Exception:
+        _mb.showinfo("歌词缓存目录", ld)
+    print("[缓存] 打开歌词缓存:", ld)
 
 
 class _LogHub:
@@ -3850,7 +4200,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.7.3")#设置标题
+    root.title("USB屏幕助手 v2.8.0")#设置标题
     size_show=pyautogui.size()
     # [v2.7.0] 音乐控制区拆到独立「音乐」标签页 + 各页可滚动，窗口恢复正常高度
     win_h = min(size_show.height - 60, Show_H + 260)
@@ -4044,6 +4394,16 @@ def UI_Page():#进行图像界面显示
     tk.Checkbutton(set_body, text="读取音乐播放信息(系统媒体/SMTC,用于音乐页)",
                    variable=smtc_var, command=_on_smtc_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
 
+    # [v2.8.0] 桌面歌词窗口 OCR 校准开关
+    def _on_ocr_toggle():
+        SETTINGS["lyric_ocr_enabled"] = bool(ocr_var.get())
+        save_settings()
+        print("[设置] 桌面歌词OCR校准:", "开启" if SETTINGS["lyric_ocr_enabled"] else "关闭")
+
+    ocr_var = tk.IntVar(value=1 if SETTINGS.get("lyric_ocr_enabled", True) else 0)
+    tk.Checkbutton(set_body, text="歌词窗口OCR校准(读网易云桌面歌词对齐进度,更准)",
+                   variable=ocr_var, command=_on_ocr_toggle, anchor="w", justify="left").pack(fill="x", padx=26, pady=2)
+
     # [v2.5] 歌词：打开歌词目录（把 lrc/txt 按歌名放进去即可滚动显示）
     def _open_lyric_dir():
         d = os.path.join(PROGRAM_DIR, "lyrics")
@@ -4077,7 +4437,20 @@ def UI_Page():#进行图像界面显示
         msg += "\n选中标题: " + (snap.get("title") or "<无>")
         msg += "\nSMTC进度: %.1fs / %.1fs" % (snap.get("position") or 0.0, snap.get("duration") or 0.0)
         msg += "\n播放状态: %s" % _status_label(snap.get("status", ""))
-        msg += "\n\n—— 若列表为空或没有网易云 ——\n"
+        # [v2.8.0] OCR 校准诊断
+        with _ocr_lock:
+            _os = dict(OCR_STATE)
+        msg += "\n\n—— 桌面歌词 OCR 校准 ——\n"
+        msg += "引擎: %s | 开关: %s | 找到网易云窗口: %s\n" % (
+            "可用" if _os.get("available") else "不可用",
+            "开" if _os.get("enabled") else "关",
+            "是" if _os.get("window_found") else "否")
+        msg += "成功校准次数: %d | 最近: %s\n" % (
+            _os.get("match_count", 0), _os.get("diag") or "（暂无，请播放并开启桌面歌词）")
+        if _os.get("fail_reason"):
+            msg += "失败原因: %s\n" % _os["fail_reason"]
+        msg += "提示: 需在网易云开启「桌面歌词」并让其显示在屏幕上; OCR 读当前歌词行对齐进度。\n"
+        msg += "\n—— 若列表为空或没有网易云 ——\n"
         msg += "1) 网易云音乐需开启「设置 → 允许操作系统媒体控制/桌面歌词」\n"
         msg += "2) 先播放一首歌,等几秒再点本按钮\n"
         msg += "3) 确认网易云版本较新(旧版不注册 SMTC)\n"
@@ -4268,15 +4641,18 @@ def UI_Page():#进行图像界面显示
     row4 = tk.Frame(mbox); row4.pack(anchor="w", padx=8, pady=(2, 6))
     tk.Label(row4, text="歌词/封面优先用本地缓存，缺了自动从官方接口下载并缓存。",
              font=("Microsoft YaHei", 8), fg="gray").pack(side="left")
-    tk.Button(row4, text="打开缓存目录", width=12,
-              command=music_open_cache_dir).pack(side="left", padx=6)
+    # [v2.8.0] 缓存按钮分两个：歌词缓存(常用) + 封面缓存，原来只有一个打开封面目录
+    tk.Button(row4, text="歌词缓存文件夹", width=15,
+              command=music_open_lyric_cache_dir).pack(side="left", padx=(6, 2))
+    tk.Button(row4, text="封面缓存", width=10,
+              command=music_open_cache_dir).pack(side="left", padx=2)
 
     tk.Button(set_body, text="打开日志文件", command=lambda: _tray_open_log()).pack(anchor="w", padx=26, pady=6)
     tk.Label(set_body, text="配置文件：" + CONFIG_PATH, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(set_body, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.7.3 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
+    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.8.0 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4530,11 +4906,13 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.7.3 (2026-12-19) · 暗化滑块+背景色+歌词平滑滚动版 <<<")
+print("  >>> 程序版本 v2.8.0 (2026-12-19) · 桌面歌词OCR校准 + 计时误差修复版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
+print("  >>> v2.8.0: 桌面歌词窗口OCR校准(读网易云当前歌词行对齐进度,消除计时误差) + 补SMTC采样滞后 + 单调时钟 <<<")
+print("  >>> v2.8.0: 新增「歌词缓存文件夹」按钮 + 设置页OCR开关 + 诊断显示OCR状态 <<<")
 print("  >>> v2.7.3: 暗化滑块独立一行(不再被挤扁) + 背景主题色加深 + 三行歌词像素级平滑滚动(慢慢划过,行首起步) <<<")
 print("  >>> v2.7.2: 长歌词左右滚动(暂停即停) + 单曲循环每轮重滚(修复标记死锁) <<<")
 print("  >>> v2.7.1: 暗化对所有背景模式生效(拖滑块即时预览) + 进度对齐提示换行 + 按钮健壮性 <<<")
@@ -4545,7 +4923,7 @@ print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯�
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.7.3, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.8.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
@@ -4617,6 +4995,7 @@ def main():
         return
     timer1.start()
     start_smtc_reader()  # [v2.1 新增] 启动音乐信息读取线程(失败不影响主程序)
+    start_lyric_ocr()    # [v2.8.0 新增] 启动桌面歌词OCR校准线程(失败自动降级)
     try:
         Thread2.start()
     except Exception as exc:
