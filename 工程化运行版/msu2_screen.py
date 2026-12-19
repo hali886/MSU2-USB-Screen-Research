@@ -1196,14 +1196,14 @@ def _image_bg():
         return None
     try:
         st = os.stat(path)
-        dim = SETTINGS.get("music_bg_dim", 40)
-        key = (path, getattr(st, "st_mtime_ns", st.st_mtime), st.st_size, dim)
+        # [v2.7.1] 暗化统一在 _new_bg 里做，这里只缓存裁剪后的原图，避免重复暗化
+        key = (path, getattr(st, "st_mtime_ns", st.st_mtime), st.st_size)
     except Exception:
         return None
     if _BG_CACHE.get("key") != key:
         try:
             src = Image.open(path).convert("RGB")
-            im = _apply_dim(_cover_fit(src, 160, 80), dim)
+            im = _cover_fit(src, 160, 80)
             _BG_CACHE["key"] = key
             _BG_CACHE["img"] = im
         except Exception as e:
@@ -1213,20 +1213,24 @@ def _image_bg():
 
 
 def _new_bg(theme):
-    """统一的背景创建入口：主题色渐变 / 自定义渐变 / 背景图片 / 纯色深色。"""
+    """统一的背景创建入口：主题色渐变 / 自定义渐变 / 背景图片 / 纯色深色。
+    [v2.7.1] 暗化对四种模式统一生效（原来只有背景图模式吃暗化，拖滑块没反应）。"""
     mode = SETTINGS.get("music_bg_mode", "theme")
     if mode == "image":
         im = _image_bg()
-        if im is not None:
-            return im
+        if im is None:
+            im = _gradient_bg(theme) if SETTINGS.get("music_gradient_bg", True) \
+                else Image.new("RGB", (160, 80), (12, 12, 20))
     elif mode == "custom":
-        return _custom_gradient_bg(SETTINGS.get("music_bg_top", "#241018"),
-                                   SETTINGS.get("music_bg_bottom", "#05050A"))
+        im = _custom_gradient_bg(SETTINGS.get("music_bg_top", "#241018"),
+                                 SETTINGS.get("music_bg_bottom", "#05050A"))
     elif mode == "solid":
-        return Image.new("RGB", (160, 80), (12, 12, 20))
-    if SETTINGS.get("music_gradient_bg", True):
-        return _gradient_bg(theme)
-    return Image.new("RGB", (160, 80), (12, 12, 20))
+        im = Image.new("RGB", (160, 80), (12, 12, 20))
+    elif SETTINGS.get("music_gradient_bg", True):
+        im = _gradient_bg(theme)
+    else:
+        im = Image.new("RGB", (160, 80), (12, 12, 20))
+    return _apply_dim(im, SETTINGS.get("music_bg_dim", 40))
 
 
 def _draw_vinyl(im, draw, snap, angle, playing, cx, cy, R, theme):
@@ -3755,7 +3759,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.7.0")#设置标题
+    root.title("USB屏幕助手 v2.7.1")#设置标题
     size_show=pyautogui.size()
     # [v2.7.0] 音乐控制区拆到独立「音乐」标签页 + 各页可滚动，窗口恢复正常高度
     win_h = min(size_show.height - 60, Show_H + 260)
@@ -4047,8 +4051,10 @@ def UI_Page():#进行图像界面显示
               command=lambda: music_align_nudge(-10)).pack(side="left", padx=2)
     tk.Button(row_align, text="进10s", width=6,
               command=lambda: music_align_nudge(10)).pack(side="left", padx=2)
-    tk.Label(row_align, text="(看网易云进度条填秒数,如 80)",
-             font=("Microsoft YaHei", 8), fg="gray").pack(side="left", padx=3)
+    # [v2.7.1] 提示单独一行，避免和按钮挤在一起被窗口边缘裁掉
+    row_align_tip = tk.Frame(mbox); row_align_tip.pack(anchor="w", padx=8, pady=(0, 2))
+    tk.Label(row_align_tip, text="提示：看网易云进度条填秒数（1分20秒填 80）；退/进10s 可微调",
+             font=("Microsoft YaHei", 8), fg="gray").pack(side="left")
 
     # [v2.6.7] 外观：歌词颜色 + 背景（模式/自定义渐变/背景图/暗化/实时预览）
     row_look = tk.Frame(mbox); row_look.pack(anchor="w", padx=8, pady=2)
@@ -4151,8 +4157,9 @@ def UI_Page():#进行图像界面显示
     tk.Button(row_bg3, text="移除", width=6, command=_clear_bg_image).pack(side="left", padx=2)
     tk.Label(row_bg3, textvariable=_bg_path_var, font=("Microsoft YaHei", 8), fg="gray",
              width=22, anchor="w").pack(side="left", padx=3)
+    # [v2.7.1] 暗化对所有背景模式生效；加宽滑块便于拖动，末尾标注仅提示
     tk.Label(row_bg3, text="暗化", font=("Microsoft YaHei", 9)).pack(side="left")
-    _dim_scale = tk.Scale(row_bg3, from_=0, to=80, orient="horizontal", length=80,
+    _dim_scale = tk.Scale(row_bg3, from_=0, to=80, orient="horizontal", length=120,
                           showvalue=True,
                           command=lambda v: (music_set_bg_dim(v), _bg_refresh_preview()))
     _dim_scale.set(SETTINGS.get("music_bg_dim", 40))
@@ -4175,7 +4182,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(set_body, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.7.0 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
+    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.7.1 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4429,11 +4436,12 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.7.0 (2026-12-19) · 独立音乐页 + 唱针抬起 + 进度对齐版 <<<")
+print("  >>> 程序版本 v2.7.1 (2026-12-19) · 暗化全模式生效 + 按钮修复版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
+print("  >>> v2.7.1: 暗化对所有背景模式生效(拖滑块即时预览) + 进度对齐提示换行 + 按钮健壮性 <<<")
 print("  >>> v2.7.0: 独立「音乐」设置页+各页可滚动 + 暂停唱针抬起 + SMTC进度兼容/手动对齐 <<<")
 print("  >>> v2.6.9: 背景面板移到设置页音乐区顶部 + 窗口加高 + 预览缩小 <<<")
 print("  >>> v2.6.8: 暂停进度冻结(歌词不回开头) + 暂停时唱片停转 + 窗口兜底沿用状态 <<<")
@@ -4441,7 +4449,7 @@ print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯�
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.7.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.7.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
