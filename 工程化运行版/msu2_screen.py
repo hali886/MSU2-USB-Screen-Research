@@ -4200,7 +4200,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.8.0")#设置标题
+    root.title("USB屏幕助手 v2.8.1")#设置标题
     size_show=pyautogui.size()
     # [v2.7.0] 音乐控制区拆到独立「音乐」标签页 + 各页可滚动，窗口恢复正常高度
     win_h = min(size_show.height - 60, Show_H + 260)
@@ -4638,13 +4638,18 @@ def UI_Page():#进行图像界面显示
     _bg_prev.pack(side="left")
     _bg_refresh_preview()
 
-    row4 = tk.Frame(mbox); row4.pack(anchor="w", padx=8, pady=(2, 6))
-    tk.Label(row4, text="歌词/封面优先用本地缓存，缺了自动从官方接口下载并缓存。",
-             font=("Microsoft YaHei", 8), fg="gray").pack(side="left")
-    # [v2.8.0] 缓存按钮分两个：歌词缓存(常用) + 封面缓存，原来只有一个打开封面目录
-    tk.Button(row4, text="歌词缓存文件夹", width=15,
-              command=music_open_lyric_cache_dir).pack(side="left", padx=(6, 2))
-    tk.Button(row4, text="封面缓存", width=10,
+    # [v2.8.1 修复] 提示文字与两个缓存按钮分行排布：
+    # 原来三者挤在一行，总宽超过窗口(500px)，最右侧「封面缓存」被挤出可视区，
+    # 而滚动容器只有垂直滚动条，横向溢出永远看不到 -> 表现为「按钮又不见了」。
+    row4_tip = tk.Frame(mbox); row4_tip.pack(anchor="w", padx=8, pady=(2, 0), fill="x")
+    tk.Label(row4_tip, text="歌词/封面优先用本地缓存，缺了自动从官方接口下载并缓存。",
+             font=("Microsoft YaHei", 8), fg="gray", wraplength=450,
+             justify="left").pack(side="left")
+    row4 = tk.Frame(mbox); row4.pack(anchor="w", padx=8, pady=(3, 6))
+    # 缓存按钮分两个：歌词缓存(常用) + 封面缓存，单独一行确保都能看到
+    tk.Button(row4, text="歌词缓存文件夹", width=16,
+              command=music_open_lyric_cache_dir).pack(side="left", padx=(0, 6))
+    tk.Button(row4, text="封面缓存文件夹", width=16,
               command=music_open_cache_dir).pack(side="left", padx=2)
 
     tk.Button(set_body, text="打开日志文件", command=lambda: _tray_open_log()).pack(anchor="w", padx=26, pady=6)
@@ -4652,7 +4657,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(set_body, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.8.0 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
+    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.8.1 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4906,12 +4911,13 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.8.0 (2026-12-19) · 桌面歌词OCR校准 + 计时误差修复版 <<<")
+print("  >>> 程序版本 v2.8.1 (2026-12-19) · 修复缓存按钮被挤出可视区 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
 print("  >>> v2.8.0: 桌面歌词窗口OCR校准(读网易云当前歌词行对齐进度,消除计时误差) + 补SMTC采样滞后 + 单调时钟 <<<")
+print("  >>> v2.8.1: 缓存按钮拆成两行(提示/按钮分行),修复「封面缓存文件夹」横向溢出看不到 + 按钮文字统一 <<<")
 print("  >>> v2.8.0: 新增「歌词缓存文件夹」按钮 + 设置页OCR开关 + 诊断显示OCR状态 <<<")
 print("  >>> v2.7.3: 暗化滑块独立一行(不再被挤扁) + 背景主题色加深 + 三行歌词像素级平滑滚动(慢慢划过,行首起步) <<<")
 print("  >>> v2.7.2: 长歌词左右滚动(暂停即停) + 单曲循环每轮重滚(修复标记死锁) <<<")
@@ -4923,7 +4929,7 @@ print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯�
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.8.0, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.8.1, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
