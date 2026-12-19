@@ -1149,6 +1149,49 @@ def _marquee_text(draw, text, font, max_w, phase, speed=1.6, hold=1.2):
         return text[:12]
 
 
+def _draw_scroll_line(im, draw, text, x, y, font, max_w, fill, phase,
+                      speed=9.0, hold=1.6, center_if_fit=False):
+    """[v2.7.3] 像素级平滑横向滚动（慢慢划过去，不再逐字跳变）：
+       - 文本 <= max_w：原样绘制（需要时居中），不滚动。
+       - 超宽：把整句画到临时图，按 phase 平滑向左划动，到末尾停留后从头再来；
+         phase 用播放进度，暂停即冻结；播放开始（phase≈0）时从最前方行首起步。
+       直接在图像上绘制，返回 True 表示已处理。"""
+    text = str(text or "")
+    if not text or font is None or draw is None:
+        return False
+    try:
+        bb = draw.textbbox((0, 0), text, font=font)
+        tw = bb[2] - bb[0]
+        th = max(bb[3] - bb[1], font.size + 2)
+        if tw <= max_w:
+            dx = (max_w - tw) // 2 if center_if_fit else 0
+            draw.text((x + dx, y), text, font=font, fill=fill)
+            return True
+        # 超宽：画到临时 RGBA 图（略留左右余量），按像素偏移裁切贴回
+        pad = 2
+        tmp = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (0, 0, 0, 0))
+        td = _ImageDraw.Draw(tmp)
+        td.text((pad - bb[0], pad - bb[1]), text, font=font, fill=tuple(fill) + (255,))
+        room = tw - max_w
+        travel = room / float(speed)              # 单程滚动时长（秒），像素级平滑
+        cycle = travel + hold
+        u = (float(phase or 0.0) % cycle)
+        if u < hold:
+            off = 0.0                              # 起步：停在最前方（行首）
+        else:
+            off = (u - hold) / travel              # 0->1 平滑向左划
+        px = int(room * off)
+        seg = tmp.crop((px, 0, px + max_w, th + pad * 2))
+        im.paste(seg, (x, y - pad), seg)           # 用 alpha 贴回，保留背景渐变
+        return True
+    except Exception:
+        try:
+            draw.text((x, y), text[:max(1, int(max_w // 8))], font=font, fill=fill)
+        except Exception:
+            pass
+        return True
+
+
 def _theme_rgb():
     """主题色：来自调色模块，太暗则提亮。"""
     try:
@@ -1168,18 +1211,18 @@ def _lyric_rgb():
         return (255, 235, 120)
 
 
-def _gradient_bg(theme, w=160, h=80, strength=0.30):
-    """[v2.6.6] 主题色渐变背景：顶部混入主题色，向下渐暗到近黑，整体保留暗色调保证文字可读。"""
+def _gradient_bg(theme, w=160, h=80, strength=0.55):
+    """[v2.7.3] 主题色渐变背景：加大主题色混合比例，背景色更明显；顶部亮、向下渐暗，仍留暗色调保证文字可读。"""
     bg = Image.new("RGB", (w, h), (8, 8, 14))
     px = bg.load()
     tr, tg, tb = theme
     for y in range(h):
-        # 顶部亮、底部暗；t 从 1 到 0
+        # 顶部亮、底部暗；t 从 1 到 0，用较缓的衰减让上半部都带主题色
         t = 1.0 - (y / float(max(1, h - 1)))
-        t = t * t * strength
-        r = int(8 + tr * t)
-        g = int(8 + tg * t)
-        b = int(14 + tb * t)
+        t = (t ** 1.25) * strength
+        r = min(255, int(8 + tr * t * 1.25))
+        g = min(255, int(8 + tg * t * 1.25))
+        b = min(255, int(14 + tb * t * 1.25))
         for x in range(w):
             px[x, y] = (r, g, b)
     return bg
@@ -1398,13 +1441,12 @@ def _page_player(snap, angle, playing, theme):
         draw.text((x0, 1), t_disp, font=f_title, fill=(255, 255, 255))
         a_disp = _fit_text(draw, ("♪ " + artist) if artist else "♪ 未知歌手", f_small, avail, 9)
         draw.text((x0, 15), a_disp, font=f_small, fill=theme)
-        # 三行歌词：行距压紧，避免中文大字体挤到状态行
-        # [v2.7.2] 当前高亮行长句左右滚动（用播放进度当相位，暂停即停），上下行仍静态裁剪
+        # [v2.7.3] 三行歌词超宽都做像素级平滑滚动（播放时从行首开始，暂停即停）
         if lp:
-            draw.text((x0, 27), _fit_text(draw, lp, f_small, avail, 9), font=f_small, fill=(105, 105, 118))
-        draw.text((x0, 37), _marquee_text(draw, lc, f_lyric, avail, position), font=f_lyric, fill=_lyric_rgb())
+            _draw_scroll_line(im, draw, lp, x0, 27, f_small, avail, (105, 105, 118), position + 0.5)
+        _draw_scroll_line(im, draw, lc, x0, 37, f_lyric, avail, _lyric_rgb(), position)
         if ln:
-            draw.text((x0, 49), _fit_text(draw, ln, f_small, avail, 9), font=f_small, fill=(105, 105, 118))
+            _draw_scroll_line(im, draw, ln, x0, 49, f_small, avail, (105, 105, 118), position + 1.0)
         # 状态 + 时间合并成一行（y=61），进度条移到最底（y=72）
         status_time = ("▶ " if playing else "❚❚ ")
         if duration > 0:
@@ -1439,18 +1481,11 @@ def _page_lyric(snap, playing, theme):
         draw.text((3, 5), head, font=f_t, fill=(190, 190, 200))
     else:
         draw.text((3, 5), "未检测到播放 · 请打开网易云", font=f_t, fill=(150, 150, 165))
-    # 居中三行歌词：上 / 当前(大,高亮) / 下
+    # [v2.7.3] 三行歌词超宽都做像素级平滑滚动，短句仍居中/原样
     if lc or lp or ln:
-        draw.text((6, 22), _fit_text(draw, lp, f_p, 148, 14), font=f_p, fill=(95, 95, 108))
-        # [v2.7.2] 当前大歌词：超宽左右滚动，短句仍居中
-        cw = draw.textbbox((0, 0), lc, font=f_c)[2] - draw.textbbox((0, 0), lc, font=f_c)[0] if f_c else len(lc) * 8
-        cdisp = _marquee_text(draw, lc, f_c, 148, position)
-        if cw <= 148:
-            cx = (160 - cw) // 2
-        else:
-            cx = 6
-        draw.text((cx, 37), cdisp, font=f_c, fill=_lyric_rgb())
-        draw.text((6, 60), _fit_text(draw, ln, f_p, 148, 14), font=f_p, fill=(95, 95, 108))
+        _draw_scroll_line(im, draw, lp, 6, 22, f_p, 148, (95, 95, 108), position + 0.5)
+        _draw_scroll_line(im, draw, lc, 6, 37, f_c, 148, _lyric_rgb(), position, center_if_fit=True)
+        _draw_scroll_line(im, draw, ln, 6, 60, f_p, 148, (95, 95, 108), position + 1.0)
     else:
         draw.text((30, 40), "♪ 暂无歌词 ♪", font=f_p, fill=(120, 120, 135))
     if playing:
@@ -3815,7 +3850,7 @@ def UI_Page():#进行图像界面显示
     #创建主窗口
     root = tk.Tk() # 实例化主窗口
     APP_ROOT = root
-    root.title("USB屏幕助手 v2.7.2")#设置标题
+    root.title("USB屏幕助手 v2.7.3")#设置标题
     size_show=pyautogui.size()
     # [v2.7.0] 音乐控制区拆到独立「音乐」标签页 + 各页可滚动，窗口恢复正常高度
     win_h = min(size_show.height - 60, Show_H + 260)
@@ -4213,13 +4248,16 @@ def UI_Page():#进行图像界面显示
     tk.Button(row_bg3, text="移除", width=6, command=_clear_bg_image).pack(side="left", padx=2)
     tk.Label(row_bg3, textvariable=_bg_path_var, font=("Microsoft YaHei", 8), fg="gray",
              width=22, anchor="w").pack(side="left", padx=3)
-    # [v2.7.1] 暗化对所有背景模式生效；加宽滑块便于拖动，末尾标注仅提示
-    tk.Label(row_bg3, text="暗化", font=("Microsoft YaHei", 9)).pack(side="left")
-    _dim_scale = tk.Scale(row_bg3, from_=0, to=80, orient="horizontal", length=120,
-                          showvalue=True,
+
+    # [v2.7.3] 暗化单独一行：原来和背景图挤在一行，窗口宽度不够导致滑块被压扁、拖不动
+    row_dim = tk.Frame(bg_box); row_dim.pack(anchor="w", padx=6, pady=(2, 2), fill="x")
+    tk.Label(row_dim, text="暗化:", font=("Microsoft YaHei", 9)).pack(side="left")
+    _dim_scale = tk.Scale(row_dim, from_=0, to=80, orient="horizontal", length=230,
+                          showvalue=True, resolution=1,
                           command=lambda v: (music_set_bg_dim(v), _bg_refresh_preview()))
     _dim_scale.set(SETTINGS.get("music_bg_dim", 40))
-    _dim_scale.pack(side="left", padx=2)
+    _dim_scale.pack(side="left", padx=4)
+    tk.Label(row_dim, text="0=亮 80=暗 · 拖动即时预览", font=("Microsoft YaHei", 8), fg="gray").pack(side="left")
 
     row_bg4 = tk.Frame(bg_box); row_bg4.pack(anchor="w", padx=6, pady=(2, 4))
     _bg_prev = tk.Label(row_bg4, text="背景预览（点模式/颜色/图片实时更新）",
@@ -4238,7 +4276,7 @@ def UI_Page():#进行图像界面显示
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
     tk.Label(set_body, text="日志文件：" + LOG_HUB.file_path, font=("Microsoft YaHei", 8), fg="gray",
              wraplength=460, justify="left").pack(anchor="w", padx=26, pady=2)
-    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.7.2 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
+    tk.Label(set_body, text="MSU2 USB 屏幕助手 v2.7.3 · 三页音乐播放器版（音乐设置请到「音乐」标签页）", font=("Microsoft YaHei", 8),
              fg="gray").pack(anchor="w", padx=12, pady=(20, 4))
 
     # 启动日志拉取与系统托盘
@@ -4492,11 +4530,12 @@ def MSN_Device_1_State_machine():#MSN设备1的循环状态机
 
 # [v1.0.6] 启动版本横幅——用于确认运行的是最新 exe
 print("=" * 64)
-print("  >>> 程序版本 v2.7.2 (2026-12-19) · 长歌词滚动 + 单曲循环修复版 <<<")
+print("  >>> 程序版本 v2.7.3 (2026-12-19) · 暗化滑块+背景色+歌词平滑滚动版 <<<")
 print("  >>> 新增1: 音乐三子页(①唱片 ②播放页仿网易云 ③沉浸歌词) + 自动轮播/手动切换 <<<")
 print("  >>> 新增2: 唱片随播放旋转/暂停停止 + 横向滑动淡入淡出切页动画 <<<")
 print("  >>> 新增3: 歌词±0.5s校准按钮(按歌曲记忆) + 歌词/封面官方API下载+本地缓存 <<<")
 print("  >>> 新增4: SMTC读不到时自动用网易云窗口标题兜底 <<<")
+print("  >>> v2.7.3: 暗化滑块独立一行(不再被挤扁) + 背景主题色加深 + 三行歌词像素级平滑滚动(慢慢划过,行首起步) <<<")
 print("  >>> v2.7.2: 长歌词左右滚动(暂停即停) + 单曲循环每轮重滚(修复标记死锁) <<<")
 print("  >>> v2.7.1: 暗化对所有背景模式生效(拖滑块即时预览) + 进度对齐提示换行 + 按钮健壮性 <<<")
 print("  >>> v2.7.0: 独立「音乐」设置页+各页可滚动 + 暂停唱针抬起 + SMTC进度兼容/手动对齐 <<<")
@@ -4506,7 +4545,7 @@ print("  >>> v2.6.7: 自定义背景(主题渐变/自定义渐变/背景图/纯�
 print("  >>> v2.6.6: 单曲循环歌词重滚 + 主题色渐变背景 + 歌词颜色可选 + 唱片美化 <<<")
 print("  >>> 修复: 搜索接口改/web(旧接口被风控-462) / urlencode异常 / API失败30秒重试 <<<")
 print("  >>> 保留: 黑胶/调色/歌词滚动 / 动图烧录修复 / 退出无残留 / 页面直选 <<<")
-print("  >>> 若你看到的不是 v2.7.2, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
+print("  >>> 若你看到的不是 v2.7.3, 说明运行的是旧文件, 请删除旧 exe 重新下载! <<<")
 print("=" * 64)
 # [工程化修复] 硬件信息采集容错
 try:
